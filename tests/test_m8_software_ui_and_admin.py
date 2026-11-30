@@ -468,7 +468,7 @@ async def test_multiformat_document_upload_docx_xlsx_csv_and_kb_crud_acl() -> No
 
 
 async def test_session_workspace_file_staging_csv_sandbox_and_security() -> None:
-    container = RuntimeContainer()
+    container = RuntimeContainer(sandbox_provider=SubprocessSandboxProvider())
     await container.startup()
     app = create_app(container=container)
 

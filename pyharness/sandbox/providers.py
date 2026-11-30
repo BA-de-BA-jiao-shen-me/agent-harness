@@ -6,6 +6,7 @@ import json
 import os
 import struct
 import sys
+import urllib.parse
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -447,6 +448,38 @@ class E2BSandboxProvider(SandboxProvider):
             await self._client.aclose()
 
 
+def _is_docker_sandbox_ready(docker_host: str, image: str) -> bool:
+    """
+    Fast pre-flight probe used ONLY in `auto` mode: confirms the Docker daemon is
+    reachable, accessible to the current user, and already has `image` cached locally.
+    Explicit `docker` mode intentionally skips this fallback and fails closed.
+    """
+    encoded_image = urllib.parse.quote(image, safe="")
+    try:
+        if docker_host.startswith(("tcp://", "http://", "https://")):
+            normalized = (
+                "http://" + docker_host.removeprefix("tcp://")
+                if docker_host.startswith("tcp://")
+                else docker_host
+            ).rstrip("/")
+            with httpx.Client(timeout=0.5) as client:
+                resp = client.get(f"{normalized}/images/{encoded_image}/json")
+                return resp.status_code == 200
+        uds_path = (
+            docker_host.removeprefix("unix://")
+            if docker_host.startswith("unix://")
+            else "/var/run/docker.sock"
+        )
+        if not Path(uds_path).exists():
+            return False
+        transport = httpx.HTTPTransport(uds=uds_path)
+        with httpx.Client(transport=transport, timeout=0.5) as client:
+            resp = client.get(f"http://docker-engine/images/{encoded_image}/json")
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
 def create_sandbox_provider(
     mode: str = "auto",
     *,
@@ -459,7 +492,7 @@ def create_sandbox_provider(
     """
     Factory resolving the active SandboxProvider seam.
     - Explicit modes (`docker`, `e2b`) fail closed if required credentials/endpoints are missing.
-    - `auto` selects `e2b` -> `docker` -> `subprocess` gracefully for zero-config local/CI use.
+    - `auto` selects `e2b` -> `docker` (when daemon & image are ready) -> `subprocess` gracefully.
     """
     normalized = (mode or "auto").strip().lower()
     resolved_e2b_key = (e2b_api_key if e2b_api_key is not None else os.getenv("E2B_API_KEY", "")).strip()
@@ -495,7 +528,9 @@ def create_sandbox_provider(
     if normalized == "auto":
         if resolved_e2b_key:
             return E2BSandboxProvider(api_key=resolved_e2b_key, api_url=resolved_e2b_url)
-        if resolved_docker_host or Path("/var/run/docker.sock").exists():
+        if (resolved_docker_host or Path("/var/run/docker.sock").exists()) and _is_docker_sandbox_ready(
+            resolved_docker_host, resolved_image
+        ):
             return DockerSandboxProvider(
                 docker_host=resolved_docker_host or None,
                 image=resolved_image,
