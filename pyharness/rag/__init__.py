@@ -1,4 +1,5 @@
 from pyharness.rag.chunker import ChildChunk, HierarchicalChunker, ParentChunk
+from pyharness.rag.document_parser import DocumentParseError, DocumentParser, ParsedDocument
 from pyharness.rag.qdrant_store import BaseVectorStore, QdrantVectorStore
 from pyharness.rag.query_rewriter import QueryRewriter, RewrittenQuery
 from pyharness.rag.retriever import (
@@ -22,6 +23,8 @@ __all__ = [
     "BaseVectorStore",
     "ChildChunk",
     "DenseVectorIndex",
+    "DocumentParseError",
+    "DocumentParser",
     "HTTPCrossEncoderReranker",
     "HashingSemanticEmbedder",
     "HierarchicalChunker",
@@ -29,6 +32,7 @@ __all__ = [
     "LexicalSemanticReranker",
     "OpenAICompatibleEmbedder",
     "ParentChunk",
+    "ParsedDocument",
     "QdrantVectorStore",
     "QueryRewriter",
     "RetrievalHit",

@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+import sqlite3
+import threading
 import time
 import uuid
 from collections import deque
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -201,19 +205,271 @@ class ScheduledTaskManager:
         system_prompt: str = "You are PyHarness autonomous scheduled worker.",
         *,
         max_run_history: int = 200,
+        db_path: str | Path | None = None,
     ) -> None:
         self.engine = engine
         self.journal = journal
         self.artifact_store = artifact_store
         self.tick_interval_seconds = float(tick_interval_seconds)
         self.system_prompt = system_prompt
+        self._max_run_history = max(1, int(max_run_history))
 
         self._tasks: dict[str, ScheduledTaskSpec] = {}
-        self._runs: deque[ScheduledTaskRun] = deque(maxlen=max(1, int(max_run_history)))
+        self._runs: deque[ScheduledTaskRun] = deque(maxlen=self._max_run_history)
         self._bg_task: asyncio.Task[None] | None = None
         self._running_tasks: set[str] = set()
         self._active_run_tasks: set[asyncio.Task[Any]] = set()
         self._last_cron_minute: dict[str, tuple[int, int, int, int, int]] = {}
+
+        self._db_path: str | None = str(db_path) if db_path is not None else None
+        self._db_lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        if self._db_path is not None:
+            if self._db_path != ":memory:":
+                Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._configure_db_pragmas()
+            self._init_db_schema()
+            self._hydrate_from_db()
+
+    def _configure_db_pragmas(self) -> None:
+        if self._conn is None or self._db_path == ":memory:":
+            return
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA busy_timeout=5000;")
+
+    def _init_db_schema(self) -> None:
+        if self._conn is None:
+            return
+        with self._db_lock:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS harness_scheduled_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    interval_seconds REAL,
+                    cron_expr TEXT,
+                    session_prefix TEXT NOT NULL DEFAULT 'sched',
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    user_id TEXT NOT NULL DEFAULT 'scheduler',
+                    roles_json TEXT NOT NULL DEFAULT '["member"]',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at_ms INTEGER NOT NULL,
+                    last_run_at_ms INTEGER,
+                    run_count INTEGER NOT NULL DEFAULT 0,
+                    last_status TEXT,
+                    last_artifact_id TEXT
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS harness_scheduled_runs (
+                    run_id TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    turn_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    final_answer_preview TEXT NOT NULL DEFAULT '',
+                    artifact_id TEXT,
+                    started_at_ms INTEGER NOT NULL,
+                    finished_at_ms INTEGER NOT NULL,
+                    error TEXT
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sched_runs_finished
+                ON harness_scheduled_runs (finished_at_ms DESC, started_at_ms DESC)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sched_runs_task
+                ON harness_scheduled_runs (task_id, finished_at_ms DESC)
+                """
+            )
+            self._conn.commit()
+
+    def _hydrate_from_db(self) -> None:
+        if self._conn is None:
+            return
+        with self._db_lock:
+            task_rows = self._conn.execute(
+                """
+                SELECT task_id, name, prompt, interval_seconds, cron_expr,
+                       session_prefix, tenant_id, user_id, roles_json, enabled,
+                       created_at_ms, last_run_at_ms, run_count, last_status, last_artifact_id
+                FROM harness_scheduled_tasks
+                ORDER BY created_at_ms ASC, task_id ASC
+                """
+            ).fetchall()
+            for row in task_rows:
+                try:
+                    raw_roles = json.loads(row["roles_json"])
+                    roles = [str(r) for r in raw_roles] if isinstance(raw_roles, list) else ["member"]
+                except (ValueError, TypeError):
+                    roles = ["member"]
+                spec = ScheduledTaskSpec(
+                    task_id=str(row["task_id"]),
+                    name=str(row["name"]),
+                    prompt=str(row["prompt"]),
+                    interval_seconds=(
+                        float(row["interval_seconds"])
+                        if row["interval_seconds"] is not None
+                        else None
+                    ),
+                    cron_expr=str(row["cron_expr"]) if row["cron_expr"] is not None else None,
+                    session_prefix=str(row["session_prefix"] or "sched"),
+                    tenant_id=str(row["tenant_id"] or "default"),
+                    user_id=str(row["user_id"] or "scheduler"),
+                    roles=roles,
+                    enabled=bool(row["enabled"]),
+                    created_at_ms=int(row["created_at_ms"]),
+                    last_run_at_ms=(
+                        int(row["last_run_at_ms"])
+                        if row["last_run_at_ms"] is not None
+                        else None
+                    ),
+                    run_count=int(row["run_count"] or 0),
+                    last_status=str(row["last_status"]) if row["last_status"] is not None else None,
+                    last_artifact_id=(
+                        str(row["last_artifact_id"])
+                        if row["last_artifact_id"] is not None
+                        else None
+                    ),
+                )
+                self._tasks[spec.task_id] = spec
+
+            run_rows = self._conn.execute(
+                """
+                SELECT run_id, task_id, session_id, turn_id, status,
+                       final_answer_preview, artifact_id, started_at_ms, finished_at_ms, error
+                FROM harness_scheduled_runs
+                ORDER BY finished_at_ms DESC, started_at_ms DESC, rowid DESC
+                LIMIT ?
+                """,
+                (self._max_run_history,),
+            ).fetchall()
+            for row in reversed(run_rows):
+                self._runs.append(
+                    ScheduledTaskRun(
+                        run_id=str(row["run_id"]),
+                        task_id=str(row["task_id"]),
+                        session_id=str(row["session_id"]),
+                        turn_id=str(row["turn_id"]),
+                        status=str(row["status"]),
+                        final_answer_preview=str(row["final_answer_preview"] or ""),
+                        artifact_id=(
+                            str(row["artifact_id"]) if row["artifact_id"] is not None else None
+                        ),
+                        started_at_ms=int(row["started_at_ms"]),
+                        finished_at_ms=int(row["finished_at_ms"]),
+                        error=str(row["error"]) if row["error"] is not None else None,
+                    )
+                )
+
+    def _upsert_task_locked(self, conn: sqlite3.Connection, spec: ScheduledTaskSpec) -> None:
+        conn.execute(
+            """
+            INSERT INTO harness_scheduled_tasks (
+                task_id, name, prompt, interval_seconds, cron_expr,
+                session_prefix, tenant_id, user_id, roles_json, enabled,
+                created_at_ms, last_run_at_ms, run_count, last_status, last_artifact_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id) DO UPDATE SET
+                name = excluded.name,
+                prompt = excluded.prompt,
+                interval_seconds = excluded.interval_seconds,
+                cron_expr = excluded.cron_expr,
+                session_prefix = excluded.session_prefix,
+                tenant_id = excluded.tenant_id,
+                user_id = excluded.user_id,
+                roles_json = excluded.roles_json,
+                enabled = excluded.enabled,
+                created_at_ms = excluded.created_at_ms,
+                last_run_at_ms = excluded.last_run_at_ms,
+                run_count = excluded.run_count,
+                last_status = excluded.last_status,
+                last_artifact_id = excluded.last_artifact_id
+            """,
+            (
+                spec.task_id,
+                spec.name,
+                spec.prompt,
+                spec.interval_seconds,
+                spec.cron_expr,
+                spec.session_prefix,
+                spec.tenant_id,
+                spec.user_id,
+                json.dumps(list(spec.roles), ensure_ascii=False),
+                1 if spec.enabled else 0,
+                spec.created_at_ms,
+                spec.last_run_at_ms,
+                spec.run_count,
+                spec.last_status,
+                spec.last_artifact_id,
+            ),
+        )
+
+    def _persist_task_sync(self, spec: ScheduledTaskSpec) -> None:
+        if self._conn is None:
+            return
+        with self._db_lock:
+            if self._conn is None:
+                return
+            self._upsert_task_locked(self._conn, spec)
+            self._conn.commit()
+
+    def _delete_task_sync(self, task_id: str) -> None:
+        if self._conn is None:
+            return
+        with self._db_lock:
+            if self._conn is None:
+                return
+            self._conn.execute(
+                "DELETE FROM harness_scheduled_tasks WHERE task_id = ?",
+                (task_id,),
+            )
+            self._conn.commit()
+
+    def _persist_run_and_task_sync(
+        self,
+        run: ScheduledTaskRun,
+        spec: ScheduledTaskSpec | None,
+    ) -> None:
+        if self._conn is None:
+            return
+        with self._db_lock:
+            if self._conn is None:
+                return
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO harness_scheduled_runs (
+                    run_id, task_id, session_id, turn_id, status,
+                    final_answer_preview, artifact_id, started_at_ms, finished_at_ms, error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run.run_id,
+                    run.task_id,
+                    run.session_id,
+                    run.turn_id,
+                    run.status,
+                    run.final_answer_preview,
+                    run.artifact_id,
+                    run.started_at_ms,
+                    run.finished_at_ms,
+                    run.error,
+                ),
+            )
+            if spec is not None:
+                self._upsert_task_locked(self._conn, spec)
+            self._conn.commit()
 
     @property
     def is_running(self) -> bool:
@@ -235,6 +491,8 @@ class ScheduledTaskManager:
                 spec.cron_expr = None
 
         self._tasks[spec.task_id] = spec
+        if self._conn is not None:
+            self._persist_task_sync(spec)
         return spec
 
     def get_task(self, task_id: str) -> ScheduledTaskSpec | None:
@@ -261,6 +519,8 @@ class ScheduledTaskManager:
         if spec is None:
             return False
         spec.enabled = False
+        if self._conn is not None:
+            self._persist_task_sync(spec)
         return True
 
     def resume_task(self, task_id: str) -> bool:
@@ -268,11 +528,16 @@ class ScheduledTaskManager:
         if spec is None:
             return False
         spec.enabled = True
+        if self._conn is not None:
+            self._persist_task_sync(spec)
         return True
 
     def delete_task(self, task_id: str) -> bool:
         self._last_cron_minute.pop(task_id, None)
-        return self._tasks.pop(task_id, None) is not None
+        removed = self._tasks.pop(task_id, None) is not None
+        if removed and self._conn is not None:
+            self._delete_task_sync(task_id)
+        return removed
 
     async def _save_artifact(
         self,
@@ -464,6 +729,13 @@ class ScheduledTaskManager:
         spec.last_status = run.status
         spec.last_artifact_id = run.artifact_id
         self._runs.append(run)
+        if self._conn is not None:
+            still_registered = spec.task_id in self._tasks
+            await asyncio.to_thread(
+                self._persist_run_and_task_sync,
+                run,
+                spec if still_registered else None,
+            )
         return run
 
     def _is_due(
@@ -557,6 +829,18 @@ class ScheduledTaskManager:
             except asyncio.CancelledError:
                 pass
         self._active_run_tasks.clear()
+
+    def close(self) -> None:
+        """Close the optional SQLite persistence connection safely (idempotent)."""
+        with self._db_lock:
+            conn = self._conn
+            self._conn = None
+            if conn is not None:
+                conn.close()
+
+    async def aclose(self) -> None:
+        """Asynchronously close the optional SQLite persistence connection (idempotent)."""
+        await asyncio.to_thread(self.close)
 
 
 __all__ = [

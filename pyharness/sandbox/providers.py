@@ -35,7 +35,7 @@ _GUEST_RUNNER_SCRIPT = r"""
 import ast, base64, io, json, math, statistics, sys
 from contextlib import redirect_stdout
 
-_ALLOWED_IMPORTS = {"math", "statistics", "json", "datetime", "collections", "re"}
+_ALLOWED_IMPORTS = {"math", "statistics", "json", "datetime", "collections", "re", "csv"}
 _FORBIDDEN_CALLS = {
     "eval", "exec", "compile", "open", "__import__", "getattr", "setattr",
     "delattr", "globals", "locals", "vars", "breakpoint", "input", "dir", "type",
@@ -91,9 +91,9 @@ def main():
         res = local_ns.get("result")
         if not isinstance(res, (int, float, str, list, dict, bool, type(None))):
             res = repr(res)
-        sys.stdout.write(json.dumps({"ok": True, "stdout": buf.getvalue().strip(), "result": res}, ensure_ascii=False))
+        sys.stdout.write(json.dumps({"ok": True, "stdout": buf.getvalue().strip(), "result": res}, ensure_ascii=True))
     except Exception as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error_type": type(exc).__name__, "error": str(exc)}, ensure_ascii=False))
+        sys.stdout.write(json.dumps({"ok": False, "error_type": type(exc).__name__, "error": str(exc)}, ensure_ascii=True))
 
 if __name__ == "__main__":
     main()

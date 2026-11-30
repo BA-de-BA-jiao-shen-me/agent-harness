@@ -5,10 +5,13 @@ from pyharness.security.auth import (
     AuthManager,
     AuthorizationError,
     Principal,
+    UserAccount,
     create_hs256_jwt,
     current_principal,
+    hash_password,
     use_principal,
     verify_hs256_jwt,
+    verify_password,
 )
 from pyharness.security.credential_relay import (
     CredentialLease,
@@ -39,6 +42,9 @@ __all__ = [
     "AuthenticationError",
     "AuthorizationError",
     "Principal",
+    "UserAccount",
+    "hash_password",
+    "verify_password",
     "current_principal",
     "use_principal",
     "create_hs256_jwt",

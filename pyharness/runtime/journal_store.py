@@ -27,6 +27,20 @@ class SessionRecord(BaseModel):
     parent_session_id: str | None = None
     forked_from_seq: int | None = None
     active_branch: str = "main"
+    title: str = ""
+    project_id: str = "default"
+    created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+    updated_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
+
+
+class ProjectRecord(BaseModel):
+    """Durable project workspace metadata for organizing sessions and scoped knowledge."""
+
+    project_id: str
+    name: str
+    description: str = ""
+    tenant_id: str = "default"
+    owner_user_id: str = "anonymous"
     created_at_ms: int = Field(default_factory=lambda: int(time.time() * 1000))
 
 
@@ -158,6 +172,10 @@ def _row_field(row: Any, key: str, default: Any = None) -> Any:
         return row[key]
     except (KeyError, IndexError, TypeError):
         return default
+
+
+def _escape_like_pattern(text: str) -> str:
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
 def _summarize_event_node(ev: dict[str, Any], max_len: int = 120) -> str:
@@ -332,6 +350,8 @@ class JournalStorageBackend(ABC):
         owner_user_id: str = "anonymous",
         parent_session_id: str | None = None,
         forked_from_seq: int | None = None,
+        title: str | None = None,
+        project_id: str | None = None,
     ) -> SessionRecord:
         raise NotImplementedError
 
@@ -345,6 +365,51 @@ class JournalStorageBackend(ABC):
         tenant_id: str | None = None,
         owner_user_id: str | None = None,
     ) -> list[SessionRecord]:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def update_session(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        project_id: str | None = None,
+    ) -> SessionRecord:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def delete_session(self, session_id: str) -> bool:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def list_sessions_summary(
+        self,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+        project_id: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def create_project(
+        self,
+        project_id: str,
+        name: str,
+        *,
+        description: str = "",
+        tenant_id: str = "default",
+        owner_user_id: str = "anonymous",
+    ) -> ProjectRecord:
+        raise NotImplementedError
+
+    @abstractmethod
+    async def list_projects(
+        self,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[ProjectRecord]:
         raise NotImplementedError
 
     @abstractmethod
@@ -471,6 +536,21 @@ class SQLiteJournalStore(JournalStorageBackend):
                     parent_session_id TEXT,
                     forked_from_seq INTEGER,
                     active_branch TEXT NOT NULL DEFAULT 'main',
+                    title TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT 'default',
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS harness_projects (
+                    project_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    owner_user_id TEXT NOT NULL DEFAULT 'anonymous',
                     created_at_ms INTEGER NOT NULL
                 )
                 """
@@ -507,15 +587,22 @@ class SQLiteJournalStore(JournalStorageBackend):
                 """
             )
 
-            # Auto-migrate legacy harness_sessions tables missing active_branch
+            # Auto-migrate legacy harness_sessions tables missing branch or metadata columns
             session_cols = {
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(harness_sessions)").fetchall()
             }
-            if "active_branch" not in session_cols:
-                self._conn.execute(
-                    "ALTER TABLE harness_sessions ADD COLUMN active_branch TEXT NOT NULL DEFAULT 'main'"
-                )
+            session_migrations = (
+                ("active_branch", "TEXT NOT NULL DEFAULT 'main'"),
+                ("title", "TEXT NOT NULL DEFAULT ''"),
+                ("project_id", "TEXT NOT NULL DEFAULT 'default'"),
+                ("updated_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+            )
+            for col_name, col_ddl in session_migrations:
+                if col_name not in session_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE harness_sessions ADD COLUMN {col_name} {col_ddl}"
+                    )
 
             # Auto-migrate legacy harness_events tables missing audit or tree columns
             cols = {
@@ -571,10 +658,25 @@ class SQLiteJournalStore(JournalStorageBackend):
                 ON harness_sessions (tenant_id, owner_user_id)
                 """
             )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sessions_project
+                ON harness_sessions (project_id)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_projects_tenant
+                ON harness_projects (tenant_id)
+                """
+            )
             self._conn.commit()
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionRecord:
+        created_at_ms = int(row["created_at_ms"])
+        raw_updated = _row_field(row, "updated_at_ms", 0)
+        updated_at_ms = int(raw_updated) if raw_updated else created_at_ms
         return SessionRecord(
             session_id=row["session_id"],
             tenant_id=row["tenant_id"],
@@ -582,6 +684,20 @@ class SQLiteJournalStore(JournalStorageBackend):
             parent_session_id=row["parent_session_id"],
             forked_from_seq=row["forked_from_seq"],
             active_branch=str(_row_field(row, "active_branch") or "main"),
+            title=str(_row_field(row, "title") or ""),
+            project_id=str(_row_field(row, "project_id") or "default"),
+            created_at_ms=created_at_ms,
+            updated_at_ms=updated_at_ms,
+        )
+
+    @staticmethod
+    def _row_to_project(row: sqlite3.Row) -> ProjectRecord:
+        return ProjectRecord(
+            project_id=str(row["project_id"]),
+            name=str(row["name"]),
+            description=str(_row_field(row, "description") or ""),
+            tenant_id=str(_row_field(row, "tenant_id") or "default"),
+            owner_user_id=str(_row_field(row, "owner_user_id") or "anonymous"),
             created_at_ms=int(row["created_at_ms"]),
         )
 
@@ -610,14 +726,22 @@ class SQLiteJournalStore(JournalStorageBackend):
         owner_user_id: str = "anonymous",
         parent_session_id: str | None = None,
         forked_from_seq: int | None = None,
+        title: str | None = None,
+        project_id: str | None = None,
     ) -> SessionRecord:
+        clean_title = title.strip() if title is not None else ""
+        explicit_project = (
+            project_id.strip() if (project_id is not None and project_id.strip()) else None
+        )
+        eff_project = explicit_project or "default"
         with self._lock:
             now_ms = int(time.time() * 1000)
             self._conn.execute(
                 """
                 INSERT OR IGNORE INTO harness_sessions
-                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms)
-                VALUES (?, ?, ?, ?, ?, 'main', ?)
+                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                 active_branch, title, project_id, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, 'main', ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -625,13 +749,36 @@ class SQLiteJournalStore(JournalStorageBackend):
                     owner_user_id,
                     parent_session_id,
                     forked_from_seq,
+                    clean_title,
+                    eff_project,
+                    now_ms,
                     now_ms,
                 ),
             )
+            if explicit_project is not None and explicit_project != "default":
+                self._conn.execute(
+                    """
+                    UPDATE harness_sessions
+                    SET project_id = ?, updated_at_ms = ?
+                    WHERE session_id = ? AND project_id <> ?
+                    """,
+                    (explicit_project, now_ms, session_id, explicit_project),
+                )
+            if clean_title:
+                self._conn.execute(
+                    """
+                    UPDATE harness_sessions
+                    SET title = ?, updated_at_ms = ?
+                    WHERE session_id = ? AND title = ''
+                    """,
+                    (clean_title, now_ms, session_id),
+                )
             self._conn.commit()
             row = self._conn.execute(
                 """
-                SELECT session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms
+                SELECT session_id, tenant_id, owner_user_id, parent_session_id,
+                       forked_from_seq, active_branch, title, project_id,
+                       created_at_ms, updated_at_ms
                 FROM harness_sessions
                 WHERE session_id = ?
                 """,
@@ -647,6 +794,8 @@ class SQLiteJournalStore(JournalStorageBackend):
         owner_user_id: str = "anonymous",
         parent_session_id: str | None = None,
         forked_from_seq: int | None = None,
+        title: str | None = None,
+        project_id: str | None = None,
     ) -> SessionRecord:
         return await asyncio.to_thread(
             self._ensure_session_sync,
@@ -655,13 +804,17 @@ class SQLiteJournalStore(JournalStorageBackend):
             owner_user_id,
             parent_session_id,
             forked_from_seq,
+            title,
+            project_id,
         )
 
     def _get_session_sync(self, session_id: str) -> SessionRecord | None:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms
+                SELECT session_id, tenant_id, owner_user_id, parent_session_id,
+                       forked_from_seq, active_branch, title, project_id,
+                       created_at_ms, updated_at_ms
                 FROM harness_sessions
                 WHERE session_id = ?
                 """,
@@ -689,7 +842,9 @@ class SQLiteJournalStore(JournalStorageBackend):
         with self._lock:
             rows = self._conn.execute(
                 f"""
-                SELECT session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms
+                SELECT session_id, tenant_id, owner_user_id, parent_session_id,
+                       forked_from_seq, active_branch, title, project_id,
+                       created_at_ms, updated_at_ms
                 FROM harness_sessions
                 {where_sql}
                 ORDER BY created_at_ms DESC, session_id ASC
@@ -704,6 +859,273 @@ class SQLiteJournalStore(JournalStorageBackend):
         owner_user_id: str | None = None,
     ) -> list[SessionRecord]:
         return await asyncio.to_thread(self._list_sessions_sync, tenant_id, owner_user_id)
+
+    def _update_session_sync(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        project_id: str | None = None,
+    ) -> SessionRecord:
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT session_id FROM harness_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Session '{session_id}' not found.")
+
+            now_ms = int(time.time() * 1000)
+            updates: list[str] = ["updated_at_ms = ?"]
+            params: list[Any] = [now_ms]
+            if title is not None:
+                updates.append("title = ?")
+                params.append(title.strip())
+            if project_id is not None:
+                updates.append("project_id = ?")
+                params.append(project_id.strip() or "default")
+            params.append(session_id)
+
+            self._conn.execute(
+                f"UPDATE harness_sessions SET {', '.join(updates)} WHERE session_id = ?",
+                params,
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                """
+                SELECT session_id, tenant_id, owner_user_id, parent_session_id,
+                       forked_from_seq, active_branch, title, project_id,
+                       created_at_ms, updated_at_ms
+                FROM harness_sessions
+                WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_session(row)
+
+    async def update_session(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        project_id: str | None = None,
+    ) -> SessionRecord:
+        return await asyncio.to_thread(
+            self._update_session_sync,
+            session_id,
+            title=title,
+            project_id=project_id,
+        )
+
+    def _delete_session_sync(self, session_id: str) -> bool:
+        with self._lock:
+            cur_ev = self._conn.execute(
+                "DELETE FROM harness_events WHERE session_id = ?",
+                (session_id,),
+            )
+            self._conn.execute(
+                "DELETE FROM harness_branches WHERE session_id = ?",
+                (session_id,),
+            )
+            cur_sess = self._conn.execute(
+                "DELETE FROM harness_sessions WHERE session_id = ?",
+                (session_id,),
+            )
+            self._conn.commit()
+            return (cur_ev.rowcount or 0) > 0 or (cur_sess.rowcount or 0) > 0
+
+    async def delete_session(self, session_id: str) -> bool:
+        return await asyncio.to_thread(self._delete_session_sync, session_id)
+
+    def _list_sessions_summary_sync(
+        self,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+        project_id: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if tenant_id is not None:
+            clauses.append("s.tenant_id = ?")
+            params.append(tenant_id)
+        if owner_user_id is not None:
+            clauses.append("s.owner_user_id = ?")
+            params.append(owner_user_id)
+        if project_id is not None:
+            clauses.append("s.project_id = ?")
+            params.append(project_id)
+        if search is not None and search.strip():
+            pattern = f"%{_escape_like_pattern(search.strip().lower())}%"
+            clauses.append(
+                "(LOWER(s.title) LIKE ? ESCAPE '!' OR LOWER(s.session_id) LIKE ? ESCAPE '!')"
+            )
+            params.extend([pattern, pattern])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    s.session_id,
+                    s.title,
+                    s.project_id,
+                    s.tenant_id,
+                    s.owner_user_id,
+                    s.active_branch,
+                    COALESCE(e.event_count, 0) AS event_count,
+                    s.created_at_ms,
+                    COALESCE(NULLIF(s.updated_at_ms, 0), s.created_at_ms) AS effective_updated_at_ms
+                FROM harness_sessions AS s
+                LEFT JOIN (
+                    SELECT session_id, COUNT(*) AS event_count
+                    FROM harness_events
+                    GROUP BY session_id
+                ) AS e ON e.session_id = s.session_id
+                {where_sql}
+                ORDER BY COALESCE(NULLIF(s.updated_at_ms, 0), s.created_at_ms) DESC, s.session_id ASC
+                """,
+                params,
+            ).fetchall()
+            return [
+                {
+                    "session_id": str(r["session_id"]),
+                    "title": str(_row_field(r, "title") or ""),
+                    "project_id": str(_row_field(r, "project_id") or "default"),
+                    "tenant_id": str(r["tenant_id"]),
+                    "owner_user_id": str(r["owner_user_id"]),
+                    "active_branch": str(_row_field(r, "active_branch") or "main"),
+                    "event_count": int(r["event_count"] or 0),
+                    "created_at_ms": int(r["created_at_ms"]),
+                    "updated_at_ms": int(r["effective_updated_at_ms"]),
+                }
+                for r in rows
+            ]
+
+    async def list_sessions_summary(
+        self,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+        project_id: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._list_sessions_summary_sync,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            project_id=project_id,
+            search=search,
+        )
+
+    def _create_project_sync(
+        self,
+        project_id: str,
+        name: str,
+        *,
+        description: str = "",
+        tenant_id: str = "default",
+        owner_user_id: str = "anonymous",
+    ) -> ProjectRecord:
+        clean_pid = (project_id or "").strip()
+        clean_name = (name or "").strip()
+        if not clean_pid:
+            raise ValueError("project_id must be a non-empty string.")
+        if not clean_name:
+            raise ValueError("Project name must be a non-empty string.")
+        clean_desc = str(description or "")
+
+        with self._lock:
+            existing = self._conn.execute(
+                """
+                SELECT project_id, name, description, tenant_id, owner_user_id, created_at_ms
+                FROM harness_projects
+                WHERE project_id = ?
+                """,
+                (clean_pid,),
+            ).fetchone()
+            if existing is not None:
+                if str(existing["tenant_id"]) != tenant_id:
+                    raise ValueError(f"Project '{clean_pid}' already exists.")
+                self._conn.execute(
+                    """
+                    UPDATE harness_projects
+                    SET name = ?, description = ?
+                    WHERE project_id = ?
+                    """,
+                    (clean_name, clean_desc, clean_pid),
+                )
+                self._conn.commit()
+            else:
+                now_ms = int(time.time() * 1000)
+                self._conn.execute(
+                    """
+                    INSERT INTO harness_projects
+                    (project_id, name, description, tenant_id, owner_user_id, created_at_ms)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (clean_pid, clean_name, clean_desc, tenant_id, owner_user_id, now_ms),
+                )
+                self._conn.commit()
+            row = self._conn.execute(
+                """
+                SELECT project_id, name, description, tenant_id, owner_user_id, created_at_ms
+                FROM harness_projects
+                WHERE project_id = ?
+                """,
+                (clean_pid,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_project(row)
+
+    async def create_project(
+        self,
+        project_id: str,
+        name: str,
+        *,
+        description: str = "",
+        tenant_id: str = "default",
+        owner_user_id: str = "anonymous",
+    ) -> ProjectRecord:
+        return await asyncio.to_thread(
+            self._create_project_sync,
+            project_id,
+            name,
+            description=description,
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+        )
+
+    def _list_projects_sync(
+        self,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[ProjectRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT project_id, name, description, tenant_id, owner_user_id, created_at_ms
+                FROM harness_projects
+                {where_sql}
+                ORDER BY created_at_ms DESC, project_id ASC
+                """,
+                params,
+            ).fetchall()
+            return [self._row_to_project(r) for r in rows]
+
+    async def list_projects(
+        self,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[ProjectRecord]:
+        return await asyncio.to_thread(self._list_projects_sync, tenant_id=tenant_id)
 
     def _append_event_sync(
         self,
@@ -725,10 +1147,11 @@ class SQLiteJournalStore(JournalStorageBackend):
             self._conn.execute(
                 """
                 INSERT OR IGNORE INTO harness_sessions
-                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms)
-                VALUES (?, ?, ?, NULL, NULL, 'main', ?)
+                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                 active_branch, title, project_id, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, NULL, NULL, 'main', '', 'default', ?, ?)
                 """,
-                (session_id, tenant_id, user_id, now_ms),
+                (session_id, tenant_id, user_id, now_ms, now_ms),
             )
             if branch_name is not None and branch_name.strip():
                 eff_branch = branch_name.strip()
@@ -855,6 +1278,32 @@ class SQLiteJournalStore(JournalStorageBackend):
                 """,
                 (event_id, session_id, eff_branch),
             )
+            auto_title: str | None = None
+            if ev_type == "turn_start":
+                raw_user_input = payload_dict.get("user_input")
+                if raw_user_input is not None:
+                    cleaned_input = str(raw_user_input).strip()
+                    if cleaned_input:
+                        auto_title = cleaned_input[:60]
+            if auto_title:
+                self._conn.execute(
+                    """
+                    UPDATE harness_sessions
+                    SET updated_at_ms = ?,
+                        title = CASE WHEN title = '' THEN ? ELSE title END
+                    WHERE session_id = ?
+                    """,
+                    (now_ms, auto_title, session_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE harness_sessions
+                    SET updated_at_ms = ?
+                    WHERE session_id = ?
+                    """,
+                    (now_ms, session_id),
+                )
             self._conn.commit()
 
         return {
@@ -976,7 +1425,7 @@ class SQLiteJournalStore(JournalStorageBackend):
                 raise ValueError(f"Target session '{new_session_id}' already exists.")
 
             source_session = self._conn.execute(
-                "SELECT session_id FROM harness_sessions WHERE session_id = ?",
+                "SELECT session_id, title, project_id FROM harness_sessions WHERE session_id = ?",
                 (source_session_id,),
             ).fetchone()
 
@@ -1006,12 +1455,19 @@ class SQLiteJournalStore(JournalStorageBackend):
 
             effective_seq = int(source_rows[-1]["seq"]) if source_rows else (at_seq or 0)
             now_ms = int(time.time() * 1000)
+            fork_title = str(_row_field(source_session, "title") or "") if source_session is not None else ""
+            fork_project_id = (
+                str(_row_field(source_session, "project_id") or "default")
+                if source_session is not None
+                else "default"
+            )
 
             self._conn.execute(
                 """
                 INSERT INTO harness_sessions
-                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms)
-                VALUES (?, ?, ?, ?, ?, 'main', ?)
+                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                 active_branch, title, project_id, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, 'main', ?, ?, ?, ?)
                 """,
                 (
                     new_session_id,
@@ -1019,6 +1475,9 @@ class SQLiteJournalStore(JournalStorageBackend):
                     owner_user_id,
                     source_session_id,
                     effective_seq,
+                    fork_title,
+                    fork_project_id,
+                    now_ms,
                     now_ms,
                 ),
             )
@@ -1131,7 +1590,10 @@ class SQLiteJournalStore(JournalStorageBackend):
                 parent_session_id=source_session_id,
                 forked_from_seq=effective_seq,
                 active_branch="main",
+                title=fork_title,
+                project_id=fork_project_id,
                 created_at_ms=now_ms,
+                updated_at_ms=now_ms,
             )
             return record, len(source_rows)
 
@@ -1234,10 +1696,11 @@ class SQLiteJournalStore(JournalStorageBackend):
                 self._conn.execute(
                     """
                     INSERT OR IGNORE INTO harness_sessions
-                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms)
-                    VALUES (?, 'default', 'anonymous', NULL, NULL, 'main', ?)
+                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                     active_branch, title, project_id, created_at_ms, updated_at_ms)
+                    VALUES (?, 'default', 'anonymous', NULL, NULL, 'main', '', 'default', ?, ?)
                     """,
-                    (session_id, now_ms),
+                    (session_id, now_ms, now_ms),
                 )
 
             if clean_name != "main":
@@ -1579,6 +2042,21 @@ class PostgresJournalStore(JournalStorageBackend):
                     parent_session_id TEXT,
                     forked_from_seq INTEGER,
                     active_branch TEXT NOT NULL DEFAULT 'main',
+                    title TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT 'default',
+                    created_at_ms BIGINT NOT NULL,
+                    updated_at_ms BIGINT NOT NULL DEFAULT 0
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS harness_projects (
+                    project_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
+                    owner_user_id TEXT NOT NULL DEFAULT 'anonymous',
                     created_at_ms BIGINT NOT NULL
                 )
                 """
@@ -1619,6 +2097,15 @@ class PostgresJournalStore(JournalStorageBackend):
                 "ALTER TABLE harness_sessions ADD COLUMN IF NOT EXISTS active_branch TEXT NOT NULL DEFAULT 'main'"
             )
             await conn.execute(
+                "ALTER TABLE harness_sessions ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT ''"
+            )
+            await conn.execute(
+                "ALTER TABLE harness_sessions ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'default'"
+            )
+            await conn.execute(
+                "ALTER TABLE harness_sessions ADD COLUMN IF NOT EXISTS updated_at_ms BIGINT NOT NULL DEFAULT 0"
+            )
+            await conn.execute(
                 "ALTER TABLE harness_events ADD COLUMN IF NOT EXISTS parent_event_id TEXT"
             )
             await conn.execute(
@@ -1642,9 +2129,24 @@ class PostgresJournalStore(JournalStorageBackend):
                 ON harness_sessions (tenant_id, owner_user_id)
                 """
             )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sessions_project
+                ON harness_sessions (project_id)
+                """
+            )
+            await conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_projects_tenant
+                ON harness_projects (tenant_id)
+                """
+            )
 
     @staticmethod
     def _row_to_session(row: Any) -> SessionRecord:
+        created_at_ms = int(row["created_at_ms"])
+        raw_updated = _row_field(row, "updated_at_ms", 0)
+        updated_at_ms = int(raw_updated) if raw_updated else created_at_ms
         return SessionRecord(
             session_id=row["session_id"],
             tenant_id=row["tenant_id"],
@@ -1652,6 +2154,20 @@ class PostgresJournalStore(JournalStorageBackend):
             parent_session_id=row["parent_session_id"],
             forked_from_seq=row["forked_from_seq"],
             active_branch=str(_row_field(row, "active_branch") or "main"),
+            title=str(_row_field(row, "title") or ""),
+            project_id=str(_row_field(row, "project_id") or "default"),
+            created_at_ms=created_at_ms,
+            updated_at_ms=updated_at_ms,
+        )
+
+    @staticmethod
+    def _row_to_project(row: Any) -> ProjectRecord:
+        return ProjectRecord(
+            project_id=str(row["project_id"]),
+            name=str(row["name"]),
+            description=str(_row_field(row, "description") or ""),
+            tenant_id=str(_row_field(row, "tenant_id") or "default"),
+            owner_user_id=str(_row_field(row, "owner_user_id") or "anonymous"),
             created_at_ms=int(row["created_at_ms"]),
         )
 
@@ -1682,15 +2198,23 @@ class PostgresJournalStore(JournalStorageBackend):
         owner_user_id: str = "anonymous",
         parent_session_id: str | None = None,
         forked_from_seq: int | None = None,
+        title: str | None = None,
+        project_id: str | None = None,
     ) -> SessionRecord:
         pool = await self.connect()
+        clean_title = title.strip() if title is not None else ""
+        explicit_project = (
+            project_id.strip() if (project_id is not None and project_id.strip()) else None
+        )
+        eff_project = explicit_project or "default"
         now_ms = int(time.time() * 1000)
         async with pool.acquire() as conn:
             await conn.execute(
                 """
                 INSERT INTO harness_sessions
-                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms)
-                VALUES ($1, $2, $3, $4, $5, 'main', $6)
+                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                 active_branch, title, project_id, created_at_ms, updated_at_ms)
+                VALUES ($1, $2, $3, $4, $5, 'main', $6, $7, $8, $9)
                 ON CONFLICT (session_id) DO NOTHING
                 """,
                 session_id,
@@ -1698,11 +2222,38 @@ class PostgresJournalStore(JournalStorageBackend):
                 owner_user_id,
                 parent_session_id,
                 forked_from_seq,
+                clean_title,
+                eff_project,
+                now_ms,
                 now_ms,
             )
+            if explicit_project is not None and explicit_project != "default":
+                await conn.execute(
+                    """
+                    UPDATE harness_sessions
+                    SET project_id = $1, updated_at_ms = $2
+                    WHERE session_id = $3 AND project_id <> $1
+                    """,
+                    explicit_project,
+                    now_ms,
+                    session_id,
+                )
+            if clean_title:
+                await conn.execute(
+                    """
+                    UPDATE harness_sessions
+                    SET title = $1, updated_at_ms = $2
+                    WHERE session_id = $3 AND title = ''
+                    """,
+                    clean_title,
+                    now_ms,
+                    session_id,
+                )
             row = await conn.fetchrow(
                 """
-                SELECT session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms
+                SELECT session_id, tenant_id, owner_user_id, parent_session_id,
+                       forked_from_seq, active_branch, title, project_id,
+                       created_at_ms, updated_at_ms
                 FROM harness_sessions
                 WHERE session_id = $1
                 """,
@@ -1716,7 +2267,9 @@ class PostgresJournalStore(JournalStorageBackend):
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms
+                SELECT session_id, tenant_id, owner_user_id, parent_session_id,
+                       forked_from_seq, active_branch, title, project_id,
+                       created_at_ms, updated_at_ms
                 FROM harness_sessions
                 WHERE session_id = $1
                 """,
@@ -1742,7 +2295,9 @@ class PostgresJournalStore(JournalStorageBackend):
         async with pool.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms
+                SELECT session_id, tenant_id, owner_user_id, parent_session_id,
+                       forked_from_seq, active_branch, title, project_id,
+                       created_at_ms, updated_at_ms
                 FROM harness_sessions
                 {where_sql}
                 ORDER BY created_at_ms DESC, session_id ASC
@@ -1750,6 +2305,239 @@ class PostgresJournalStore(JournalStorageBackend):
                 *params,
             )
             return [self._row_to_session(r) for r in rows]
+
+    async def update_session(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        project_id: str | None = None,
+    ) -> SessionRecord:
+        pool = await self.connect()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", session_id)
+                existing = await conn.fetchrow(
+                    "SELECT session_id FROM harness_sessions WHERE session_id = $1",
+                    session_id,
+                )
+                if existing is None:
+                    raise KeyError(f"Session '{session_id}' not found.")
+
+                now_ms = int(time.time() * 1000)
+                updates: list[str] = ["updated_at_ms = $1"]
+                params: list[Any] = [now_ms]
+                if title is not None:
+                    params.append(title.strip())
+                    updates.append(f"title = ${len(params)}")
+                if project_id is not None:
+                    params.append(project_id.strip() or "default")
+                    updates.append(f"project_id = ${len(params)}")
+                params.append(session_id)
+                sid_idx = len(params)
+
+                await conn.execute(
+                    f"UPDATE harness_sessions SET {', '.join(updates)} WHERE session_id = ${sid_idx}",
+                    *params,
+                )
+                row = await conn.fetchrow(
+                    """
+                    SELECT session_id, tenant_id, owner_user_id, parent_session_id,
+                           forked_from_seq, active_branch, title, project_id,
+                           created_at_ms, updated_at_ms
+                    FROM harness_sessions
+                    WHERE session_id = $1
+                    """,
+                    session_id,
+                )
+                assert row is not None
+                return self._row_to_session(row)
+
+    async def delete_session(self, session_id: str) -> bool:
+        pool = await self.connect()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", session_id)
+                has_sess = await conn.fetchrow(
+                    "SELECT session_id FROM harness_sessions WHERE session_id = $1",
+                    session_id,
+                )
+                has_ev = await conn.fetchrow(
+                    "SELECT event_id FROM harness_events WHERE session_id = $1 LIMIT 1",
+                    session_id,
+                )
+                await conn.execute(
+                    "DELETE FROM harness_events WHERE session_id = $1",
+                    session_id,
+                )
+                await conn.execute(
+                    "DELETE FROM harness_branches WHERE session_id = $1",
+                    session_id,
+                )
+                await conn.execute(
+                    "DELETE FROM harness_sessions WHERE session_id = $1",
+                    session_id,
+                )
+                return has_sess is not None or has_ev is not None
+
+    async def list_sessions_summary(
+        self,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+        project_id: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        pool = await self.connect()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if tenant_id is not None:
+            params.append(tenant_id)
+            clauses.append(f"s.tenant_id = ${len(params)}")
+        if owner_user_id is not None:
+            params.append(owner_user_id)
+            clauses.append(f"s.owner_user_id = ${len(params)}")
+        if project_id is not None:
+            params.append(project_id)
+            clauses.append(f"s.project_id = ${len(params)}")
+        if search is not None and search.strip():
+            pattern = f"%{_escape_like_pattern(search.strip().lower())}%"
+            params.append(pattern)
+            p_idx = len(params)
+            clauses.append(
+                f"(LOWER(s.title) LIKE ${p_idx} ESCAPE '!' OR LOWER(s.session_id) LIKE ${p_idx} ESCAPE '!')"
+            )
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT
+                    s.session_id,
+                    s.title,
+                    s.project_id,
+                    s.tenant_id,
+                    s.owner_user_id,
+                    s.active_branch,
+                    COALESCE(e.event_count, 0) AS event_count,
+                    s.created_at_ms,
+                    COALESCE(NULLIF(s.updated_at_ms, 0), s.created_at_ms) AS effective_updated_at_ms
+                FROM harness_sessions AS s
+                LEFT JOIN (
+                    SELECT session_id, COUNT(*) AS event_count
+                    FROM harness_events
+                    GROUP BY session_id
+                ) AS e ON e.session_id = s.session_id
+                {where_sql}
+                ORDER BY COALESCE(NULLIF(s.updated_at_ms, 0), s.created_at_ms) DESC, s.session_id ASC
+                """,
+                *params,
+            )
+            return [
+                {
+                    "session_id": str(r["session_id"]),
+                    "title": str(_row_field(r, "title") or ""),
+                    "project_id": str(_row_field(r, "project_id") or "default"),
+                    "tenant_id": str(r["tenant_id"]),
+                    "owner_user_id": str(r["owner_user_id"]),
+                    "active_branch": str(_row_field(r, "active_branch") or "main"),
+                    "event_count": int(r["event_count"] or 0),
+                    "created_at_ms": int(r["created_at_ms"]),
+                    "updated_at_ms": int(r["effective_updated_at_ms"]),
+                }
+                for r in rows
+            ]
+
+    async def create_project(
+        self,
+        project_id: str,
+        name: str,
+        *,
+        description: str = "",
+        tenant_id: str = "default",
+        owner_user_id: str = "anonymous",
+    ) -> ProjectRecord:
+        clean_pid = (project_id or "").strip()
+        clean_name = (name or "").strip()
+        if not clean_pid:
+            raise ValueError("project_id must be a non-empty string.")
+        if not clean_name:
+            raise ValueError("Project name must be a non-empty string.")
+        clean_desc = str(description or "")
+
+        pool = await self.connect()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", f"proj:{clean_pid}")
+                existing = await conn.fetchrow(
+                    """
+                    SELECT project_id, name, description, tenant_id, owner_user_id, created_at_ms
+                    FROM harness_projects
+                    WHERE project_id = $1
+                    """,
+                    clean_pid,
+                )
+                if existing is not None:
+                    if str(existing["tenant_id"]) != tenant_id:
+                        raise ValueError(f"Project '{clean_pid}' already exists.")
+                    await conn.execute(
+                        """
+                        UPDATE harness_projects
+                        SET name = $1, description = $2
+                        WHERE project_id = $3
+                        """,
+                        clean_name,
+                        clean_desc,
+                        clean_pid,
+                    )
+                else:
+                    now_ms = int(time.time() * 1000)
+                    await conn.execute(
+                        """
+                        INSERT INTO harness_projects
+                        (project_id, name, description, tenant_id, owner_user_id, created_at_ms)
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                        """,
+                        clean_pid,
+                        clean_name,
+                        clean_desc,
+                        tenant_id,
+                        owner_user_id,
+                        now_ms,
+                    )
+                row = await conn.fetchrow(
+                    """
+                    SELECT project_id, name, description, tenant_id, owner_user_id, created_at_ms
+                    FROM harness_projects
+                    WHERE project_id = $1
+                    """,
+                    clean_pid,
+                )
+                assert row is not None
+                return self._row_to_project(row)
+
+    async def list_projects(
+        self,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[ProjectRecord]:
+        pool = await self.connect()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if tenant_id is not None:
+            params.append(tenant_id)
+            clauses.append(f"tenant_id = ${len(params)}")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT project_id, name, description, tenant_id, owner_user_id, created_at_ms
+                FROM harness_projects
+                {where_sql}
+                ORDER BY created_at_ms DESC, project_id ASC
+                """,
+                *params,
+            )
+            return [self._row_to_project(r) for r in rows]
 
     async def append_event(
         self,
@@ -1774,13 +2562,15 @@ class PostgresJournalStore(JournalStorageBackend):
                 await conn.execute(
                     """
                     INSERT INTO harness_sessions
-                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms)
-                    VALUES ($1, $2, $3, NULL, NULL, 'main', $4)
+                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                     active_branch, title, project_id, created_at_ms, updated_at_ms)
+                    VALUES ($1, $2, $3, NULL, NULL, 'main', '', 'default', $4, $5)
                     ON CONFLICT (session_id) DO NOTHING
                     """,
                     session_id,
                     tenant_id,
                     user_id,
+                    now_ms,
                     now_ms,
                 )
                 if branch_name is not None and branch_name.strip():
@@ -1915,6 +2705,35 @@ class PostgresJournalStore(JournalStorageBackend):
                     session_id,
                     eff_branch,
                 )
+                auto_title: str | None = None
+                if ev_type == "turn_start":
+                    raw_user_input = payload_dict.get("user_input")
+                    if raw_user_input is not None:
+                        cleaned_input = str(raw_user_input).strip()
+                        if cleaned_input:
+                            auto_title = cleaned_input[:60]
+                if auto_title:
+                    await conn.execute(
+                        """
+                        UPDATE harness_sessions
+                        SET updated_at_ms = $1,
+                            title = CASE WHEN title = '' THEN $2 ELSE title END
+                        WHERE session_id = $3
+                        """,
+                        now_ms,
+                        auto_title,
+                        session_id,
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        UPDATE harness_sessions
+                        SET updated_at_ms = $1
+                        WHERE session_id = $2
+                        """,
+                        now_ms,
+                        session_id,
+                    )
 
         return {
             "event_id": event_id,
@@ -2026,7 +2845,7 @@ class PostgresJournalStore(JournalStorageBackend):
                     raise ValueError(f"Target session '{new_session_id}' already exists.")
 
                 source_session = await conn.fetchrow(
-                    "SELECT session_id FROM harness_sessions WHERE session_id = $1",
+                    "SELECT session_id, title, project_id FROM harness_sessions WHERE session_id = $1",
                     source_session_id,
                 )
                 if at_seq is None:
@@ -2056,18 +2875,32 @@ class PostgresJournalStore(JournalStorageBackend):
 
                 effective_seq = int(source_rows[-1]["seq"]) if source_rows else (at_seq or 0)
                 now_ms = int(time.time() * 1000)
+                fork_title = (
+                    str(_row_field(source_session, "title") or "")
+                    if source_session is not None
+                    else ""
+                )
+                fork_project_id = (
+                    str(_row_field(source_session, "project_id") or "default")
+                    if source_session is not None
+                    else "default"
+                )
 
                 await conn.execute(
                     """
                     INSERT INTO harness_sessions
-                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms)
-                    VALUES ($1, $2, $3, $4, $5, 'main', $6)
+                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                     active_branch, title, project_id, created_at_ms, updated_at_ms)
+                    VALUES ($1, $2, $3, $4, $5, 'main', $6, $7, $8, $9)
                     """,
                     new_session_id,
                     tenant_id,
                     owner_user_id,
                     source_session_id,
                     effective_seq,
+                    fork_title,
+                    fork_project_id,
+                    now_ms,
                     now_ms,
                 )
 
@@ -2177,7 +3010,10 @@ class PostgresJournalStore(JournalStorageBackend):
             parent_session_id=source_session_id,
             forked_from_seq=effective_seq,
             active_branch="main",
+            title=fork_title,
+            project_id=fork_project_id,
             created_at_ms=now_ms,
+            updated_at_ms=now_ms,
         )
         return record, len(source_rows)
 
@@ -2271,11 +3107,13 @@ class PostgresJournalStore(JournalStorageBackend):
                     await conn.execute(
                         """
                         INSERT INTO harness_sessions
-                        (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq, active_branch, created_at_ms)
-                        VALUES ($1, 'default', 'anonymous', NULL, NULL, 'main', $2)
+                        (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                         active_branch, title, project_id, created_at_ms, updated_at_ms)
+                        VALUES ($1, 'default', 'anonymous', NULL, NULL, 'main', '', 'default', $2, $3)
                         ON CONFLICT (session_id) DO NOTHING
                         """,
                         session_id,
+                        now_ms,
                         now_ms,
                     )
 

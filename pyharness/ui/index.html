@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#2563eb" />
+  <meta name="description" content="PyHarness Enterprise AI Agent Workbench &amp; Governance Control Plane" />
+  <title>PyHarness Enterprise — 智能体对话工作台 &amp; 企业管理台</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%233b82f6'/%3E%3Cstop offset='100%25' stop-color='%236366f1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%230b1120'/%3E%3Crect x='4' y='4' width='56' height='56' rx='13' fill='url(%23g)' fill-opacity='0.22' stroke='url(%23g)' stroke-width='2.5'/%3E%3Cpath d='M19 46V18h14c7 0 11 4 11 10s-4 10-11 10h-6v8h-8zm8-15h6c3 0 5-1.4 5-3.5S36 24 33 24h-6v7z' fill='%23f8fafc'/%3E%3Ccircle cx='45' cy='44' r='4.2' fill='%2338bdf8'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/ui/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Global Header -->
+    <header class="global-header">
+      <div class="header-left">
+        <button type="button" id="btn-toggle-sidebar" class="icon-btn mobile-only" title="切换会话侧边栏" aria-label="切换侧边栏">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="3" y1="6" x2="21" y2="6" />
+            <line x1="3" y1="12" x2="21" y2="12" />
+            <line x1="3" y1="18" x2="21" y2="18" />
+          </svg>
+        </button>
+        <div class="brand-lockup">
+          <svg class="brand-logo" width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
+            <defs>
+              <linearGradient id="phGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#3b82f6" />
+                <stop offset="100%" stop-color="#6366f1" />
+              </linearGradient>
+            </defs>
+            <rect width="64" height="64" rx="16" fill="#0f172a" />
+            <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#phGrad)" fill-opacity="0.2" stroke="url(#phGrad)" stroke-width="3" />
+            <path d="M19 46V18h14c7 0 11 4 11 10s-4 10-11 10h-6v8h-8zm8-15h6c3 0 5-1.4 5-3.5S36 24 33 24h-6v7z" fill="#f8fafc" />
+            <circle cx="45" cy="44" r="4.5" fill="#38bdf8" />
+          </svg>
+          <div class="brand-text">
+            <span class="brand-name">PyHarness</span>
+            <span id="header-version-badge" class="badge badge-indigo">v0.5.0</span>
+          </div>
+          <span id="header-mode-pill" class="badge badge-slate hide-sm" title="当前运行时模式">enterprise</span>
+        </div>
+      </div>
+
+      <nav class="mode-switcher" aria-label="主工作台切换">
+        <button type="button" id="nav-mode-chat" class="mode-btn active" data-mode="chat">
+          <span class="mode-icon" aria-hidden="true">💬</span>
+          <span>对话工作台</span>
+        </button>
+        <button type="button" id="nav-mode-admin" class="mode-btn" data-mode="admin">
+          <span class="mode-icon" aria-hidden="true">🛠️</span>
+          <span>企业管理台</span>
+          <span id="header-approval-badge" class="count-pill pill-amber hidden" title="待审批事项">0</span>
+        </button>
+      </nav>
+
+      <div class="header-right">
+        <div id="user-badge" class="user-badge" title="当前登录身份">
+          <div id="user-avatar" class="user-avatar">A</div>
+          <div class="user-meta hide-md">
+            <div class="user-line">
+              <span id="user-id-label" class="user-id">anonymous</span>
+              <span id="user-tenant-label" class="user-tenant">default</span>
+            </div>
+            <div id="user-roles-label" class="user-roles">member</div>
+          </div>
+        </div>
+        <button type="button" id="btn-open-auth" class="btn btn-secondary btn-sm">
+          登录 / 切换账号
+        </button>
+      </div>
+    </header>
+
+    <!-- VIEW 1: CHAT SOFTWARE WORKSPACE -->
+    <main id="view-chat" class="workspace-view chat-workspace">
+      <!-- Left Session Sidebar -->
+      <aside id="chat-sidebar" class="chat-sidebar">
+        <div class="sidebar-top">
+          <button type="button" id="btn-new-chat" class="btn btn-primary btn-block">
+            <span>＋</span>
+            <span>新建对话</span>
+          </button>
+
+          <div class="project-row">
+            <select id="project-filter" class="select-input" aria-label="按项目筛选">
+              <option value="">全部项目</option>
+            </select>
+            <button type="button" id="btn-new-project" class="btn btn-ghost btn-sm" title="新建项目">＋ 项目</button>
+          </div>
+
+          <div class="search-wrap">
+            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input type="search" id="session-search" class="text-input search-input" placeholder="搜索历史会话..." autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="sidebar-section-label">
+          <span>会话列表</span>
+          <span id="session-count-label" class="muted-text">0</span>
+        </div>
+
+        <div id="session-list" class="session-list" role="list"></div>
+      </aside>
+
+      <!-- Center Main Chat Pane -->
+      <section class="chat-main">
+        <!-- Context Toolbar -->
+        <div class="chat-toolbar">
+          <div class="toolbar-left">
+            <div class="session-heading">
+              <h1 id="active-session-title" class="session-title" title="点击右侧铅笔可重命名">新对话</h1>
+              <span id="active-session-id" class="mono-chip" title="当前 Session ID">sess_new</span>
+              <span id="audit-status-chip" class="badge hidden"></span>
+            </div>
+          </div>
+
+          <div class="toolbar-actions">
+            <div class="branch-control">
+              <span class="toolbar-label hide-lg">分支</span>
+              <select id="branch-select" class="select-input select-sm" title="切换会话树分支">
+                <option value="main">main</option>
+              </select>
+              <button type="button" id="btn-toggle-branch-input" class="btn btn-ghost btn-xs" title="创建零拷贝分支">＋ 分支</button>
+              <div id="branch-create-popover" class="branch-popover hidden">
+                <input type="text" id="new-branch-name" class="text-input input-xs" placeholder="分支名如 exp-1" />
+                <button type="button" id="btn-create-branch-confirm" class="btn btn-primary btn-xs">创建</button>
+                <button type="button" id="btn-create-branch-cancel" class="btn btn-ghost btn-xs">取消</button>
+              </div>
+            </div>
+
+            <button type="button" id="btn-fork-session" class="btn btn-ghost btn-xs" title="克隆当前会话为新轨迹">
+              Fork
+            </button>
+            <button type="button" id="btn-reconnect-stream" class="btn btn-ghost btn-xs" title="从 last_seq 断线重连 SSE">
+              断线重连
+            </button>
+            <button type="button" id="btn-verify-audit" class="btn btn-ghost btn-xs" title="验证 SHA-256 防篡改审计哈希链">
+              审计验签
+            </button>
+            <button type="button" id="btn-toggle-drawer" class="btn btn-secondary btn-xs" title="展开/收起实时事件瀑布抽屉">
+              <span>事件抽屉</span>
+              <span id="drawer-event-count" class="count-pill pill-indigo">0</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Staged Session Files Bar -->
+        <div id="staged-files-bar" class="staged-files-bar hidden">
+          <span class="staged-label">📎 会话工作区文件:</span>
+          <div id="staged-files-list" class="staged-files-list"></div>
+        </div>
+
+        <!-- Messages Timeline -->
+        <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+        <!-- Bottom Composer Dock -->
+        <div class="chat-composer-dock">
+          <div class="composer-card">
+            <div class="composer-top-bar">
+              <div class="composer-tools">
+                <input
+                  type="file"
+                  id="chat-file-input"
+                  class="hidden"
+                  accept=".md,.markdown,.txt,.log,.csv,.json,.docx,.xlsx,.pdf"
+                />
+                <button type="button" id="btn-attach-file" class="btn btn-ghost btn-xs" title="上传文件到当前会话沙箱工作区">
+                  📎 上传文件
+                </button>
+                <label class="checkbox-inline" title="上传会话文件时同时切分索引到企业 RAG 知识库">
+                  <input type="checkbox" id="chk-file-rag" />
+                  <span>同步入库 RAG</span>
+                </label>
+              </div>
+              <div id="composer-status" class="composer-status">就绪 · Enter 发送 · Shift+Enter 换行</div>
+            </div>
+
+            <div class="composer-input-row">
+              <textarea
+                id="chat-input"
+                class="composer-textarea"
+                rows="2"
+                placeholder="输入问题或指令...（任务运行中可发送 ⚡ 纠偏 或 📥 追加）"
+              ></textarea>
+              <div class="composer-buttons">
+                <button type="button" id="btn-send" class="btn btn-primary">
+                  发送
+                </button>
+                <button type="button" id="btn-steer" class="btn btn-amber hidden" title="立即向运行中的 Agent 注入高优先级纠偏指令">
+                  ⚡ 纠偏 (Steer)
+                </button>
+                <button type="button" id="btn-followup" class="btn btn-cyan hidden" title="排入队尾，待当前轮次完成后自动执行">
+                  📥 追加 (Follow-up)
+                </button>
+                <button type="button" id="btn-cancel" class="btn btn-danger hidden" title="立即中断当前执行轮次">
+                  ⏹ 停止
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Collapsible Right Event Waterfall Drawer -->
+      <aside id="event-drawer" class="event-drawer">
+        <div class="drawer-header">
+          <div class="drawer-title-group">
+            <span id="stream-live-dot" class="status-dot dot-idle"></span>
+            <span class="drawer-title">事件流瀑布</span>
+            <span id="drawer-seq-badge" class="mono-chip">seq #0</span>
+          </div>
+          <div class="drawer-header-actions">
+            <button type="button" id="btn-clear-events" class="btn btn-ghost btn-xs">清空</button>
+            <button type="button" id="btn-close-drawer" class="icon-btn" title="收起抽屉" aria-label="收起抽屉">✕</button>
+          </div>
+        </div>
+
+        <div class="telemetry-card">
+          <div class="telemetry-grid">
+            <div class="tele-item">
+              <span class="tele-label">Prompt / Comp</span>
+              <span id="tele-tokens" class="tele-value">0 / 0</span>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">Prefix Cache</span>
+              <span id="tele-cache" class="tele-value text-emerald">0 (0%)</span>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">Est. Cost</span>
+              <span id="tele-cost" class="tele-value">$0.0000</span>
+            </div>
+            <div class="tele-item">
+              <span class="tele-label">Audit Chain</span>
+              <span id="tele-audit" class="tele-value muted-text">未验签</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="event-waterfall-list" class="event-waterfall-list">
+          <div class="empty-mini">发送消息后，实时 SSE 事件将在此以时间线展示。</div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- VIEW 2: ENTERPRISE ADMIN CONSOLE -->
+    <main id="view-admin" class="workspace-view admin-workspace hidden">
+      <aside class="admin-nav">
+        <div class="admin-nav-header">
+          <div class="admin-nav-title">企业治理控制面</div>
+          <div class="admin-nav-sub">Enterprise Control Plane</div>
+        </div>
+
+        <nav class="admin-tab-list" aria-label="管理台功能分区">
+          <button type="button" class="admin-tab-btn active" data-admin-tab="overview">
+            <span class="tab-ico">📈</span>
+            <span class="tab-label">运行总览 &amp; FinOps</span>
+          </button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="rag">
+            <span class="tab-ico">📚</span>
+            <span class="tab-label">知识库管理</span>
+            <span id="tab-badge-rag" class="count-pill pill-slate hidden">0</span>
+          </button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="skills">
+            <span class="tab-ico">🧩</span>
+            <span class="tab-label">Skill 生命周期</span>
+            <span id="tab-badge-skills" class="count-pill pill-slate hidden">0</span>
+          </button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="mcp">
+            <span class="tab-ico">🔌</span>
+            <span class="tab-label">MCP 与工具目录</span>
+          </button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="governance">
+            <span class="tab-ico">🛡️</span>
+            <span class="tab-label">安全治理中心</span>
+            <span id="tab-badge-approvals" class="count-pill pill-amber hidden">0</span>
+          </button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="memories">
+            <span class="tab-ico">🧠</span>
+            <span class="tab-label">长期记忆管理</span>
+          </button>
+          <button type="button" class="admin-tab-btn" data-admin-tab="scheduler">
+            <span class="tab-ico">⏱️</span>
+            <span class="tab-label">定时自治任务</span>
+            <span id="tab-badge-tasks" class="count-pill pill-slate hidden">0</span>
+          </button>
+        </nav>
+
+        <div class="admin-nav-footer">
+          <a href="/metrics" target="_blank" rel="noopener noreferrer" class="external-link-pill">
+            <span>Prometheus /metrics</span>
+            <span>↗</span>
+          </a>
+          <a href="/docs" target="_blank" rel="noopener noreferrer" class="external-link-pill">
+            <span>OpenAPI /docs</span>
+            <span>↗</span>
+          </a>
+        </div>
+      </aside>
+
+      <section class="admin-main">
+        <div class="admin-topbar">
+          <div>
+            <h2 id="admin-page-title" class="admin-page-title">运行总览 &amp; FinOps</h2>
+            <p id="admin-page-subtitle" class="admin-page-subtitle">平台基础设施拓扑、多模型路由健康度与部门级 Token/费用核算</p>
+          </div>
+          <div class="admin-topbar-actions">
+            <button type="button" id="btn-admin-refresh" class="btn btn-secondary btn-sm">
+              ↻ 刷新数据
+            </button>
+          </div>
+        </div>
+
+        <div id="admin-content" class="admin-content">
+          <!-- Rendered dynamically per active admin tab -->
+        </div>
+      </section>
+    </main>
+
+    <!-- MODAL: AUTH / ACCOUNT SWITCHER -->
+    <div id="modal-auth" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-auth-title">
+      <div class="modal-card modal-lg">
+        <div class="modal-header">
+          <div>
+            <h3 id="modal-auth-title" class="modal-title">身份认证 &amp; 企业账号切换</h3>
+            <p class="modal-subtitle">支持内置演示账号一键切换、账密登录，或手动注入 Bearer JWT / API-Key</p>
+          </div>
+          <button type="button" class="icon-btn" data-close-modal="modal-auth" aria-label="关闭">✕</button>
+        </div>
+        <div class="modal-body">
+          <div id="auth-current-summary" class="info-banner"></div>
+
+          <div id="demo-accounts-section" class="auth-section">
+            <div class="section-head">
+              <h4>⚡ 一键演示账号（含四眼审批 SoD 角色）</h4>
+              <span class="muted-text">点击立即换取 JWT 并刷新工作台权限</span>
+            </div>
+            <div id="demo-accounts-grid" class="demo-accounts-grid"></div>
+          </div>
+
+          <div class="auth-two-col">
+            <form id="form-password-login" class="card-sub">
+              <h4>账号密码登录</h4>
+              <div class="form-group">
+                <label for="login-username">用户名</label>
+                <input type="text" id="login-username" class="text-input" placeholder="如 admin / supervisor / analyst" required />
+              </div>
+              <div class="form-group">
+                <label for="login-password">密码</label>
+                <input type="password" id="login-password" class="text-input" placeholder="输入登录密码" required />
+              </div>
+              <button type="submit" class="btn btn-primary btn-block">登录获取会话令牌</button>
+            </form>
+
+            <form id="form-token-login" class="card-sub">
+              <h4>直接输入 JWT / API-Key</h4>
+              <div class="form-group">
+                <label for="raw-token-input">Token（eyJ 开头自动使用 Bearer，其余使用 X-API-Key）</label>
+                <textarea id="raw-token-input" class="text-input" rows="3" placeholder="粘贴 eyJ... 或 API Key"></textarea>
+              </div>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-secondary">保存并应用</button>
+                <button type="button" id="btn-logout-token" class="btn btn-danger-ghost">清除本地凭证</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: ARTIFACT VIEWER -->
+    <div id="modal-artifact" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-artifact-title">
+      <div class="modal-card modal-xl">
+        <div class="modal-header">
+          <div>
+            <h3 id="modal-artifact-title" class="modal-title">卸载产物查看器 (Artifact)</h3>
+            <p id="modal-artifact-meta" class="modal-subtitle"></p>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-copy-artifact" class="btn btn-secondary btn-sm">复制内容</button>
+            <button type="button" id="btn-load-more-artifact" class="btn btn-primary btn-sm hidden">加载更多</button>
+            <button type="button" class="icon-btn" data-close-modal="modal-artifact" aria-label="关闭">✕</button>
+          </div>
+        </div>
+        <div class="modal-body">
+          <pre id="artifact-viewer-content" class="artifact-pre"></pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL: CREATE PROJECT -->
+    <div id="modal-project" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-project-title">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h3 id="modal-project-title" class="modal-title">新建项目空间</h3>
+          <button type="button" class="icon-btn" data-close-modal="modal-project" aria-label="关闭">✕</button>
+        </div>
+        <form id="form-create-project" class="modal-body">
+          <div class="form-group">
+            <label for="new-project-name">项目名称</label>
+            <input type="text" id="new-project-name" class="text-input" placeholder="如：金山石化运维排查" required />
+          </div>
+          <div class="form-group">
+            <label for="new-project-desc">项目描述（可选）</label>
+            <textarea id="new-project-desc" class="text-input" rows="2" placeholder="说明该项目关联的会话与长期记忆范围"></textarea>
+          </div>
+          <div class="modal-footer-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal="modal-project">取消</button>
+            <button type="submit" class="btn btn-primary">创建项目</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- MODAL: RENAME SESSION -->
+    <div id="modal-rename" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-rename-title">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h3 id="modal-rename-title" class="modal-title">编辑会话属性</h3>
+          <button type="button" class="icon-btn" data-close-modal="modal-rename" aria-label="关闭">✕</button>
+        </div>
+        <form id="form-rename-session" class="modal-body">
+          <input type="hidden" id="rename-session-id" />
+          <div class="form-group">
+            <label for="rename-session-title">会话标题</label>
+            <input type="text" id="rename-session-title" class="text-input" placeholder="输入新标题" required />
+          </div>
+          <div class="form-group">
+            <label for="rename-session-project">所属项目</label>
+            <select id="rename-session-project" class="select-input"></select>
+          </div>
+          <div class="modal-footer-actions">
+            <button type="button" class="btn btn-ghost" data-close-modal="modal-rename">取消</button>
+            <button type="submit" class="btn btn-primary">保存修改</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- TOAST NOTIFICATIONS -->
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="/ui/app.js"></script>
+</body>
+</html>

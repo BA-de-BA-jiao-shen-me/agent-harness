@@ -9,6 +9,7 @@ from pyharness.runtime.journal_store import (
     BranchInfo,
     JournalStorageBackend,
     PostgresJournalStore,
+    ProjectRecord,
     SQLiteJournalStore,
     SessionRecord,
     SessionTreeResult,
@@ -92,6 +93,8 @@ class EventJournal:
         owner_user_id: str | None = None,
         parent_session_id: str | None = None,
         forked_from_seq: int | None = None,
+        title: str | None = None,
+        project_id: str | None = None,
     ) -> SessionRecord:
         principal = current_principal.get()
         eff_tenant = tenant_id or (principal.tenant_id if principal else "default")
@@ -102,6 +105,8 @@ class EventJournal:
             owner_user_id=eff_owner,
             parent_session_id=parent_session_id,
             forked_from_seq=forked_from_seq,
+            title=title,
+            project_id=project_id,
         )
 
     async def get_session(self, session_id: str) -> SessionRecord | None:
@@ -113,6 +118,64 @@ class EventJournal:
         owner_user_id: str | None = None,
     ) -> list[SessionRecord]:
         return await self.store.list_sessions(tenant_id=tenant_id, owner_user_id=owner_user_id)
+
+    async def update_session(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        project_id: str | None = None,
+    ) -> SessionRecord:
+        return await self.store.update_session(
+            session_id,
+            title=title,
+            project_id=project_id,
+        )
+
+    async def delete_session(self, session_id: str) -> bool:
+        return await self.store.delete_session(session_id)
+
+    async def list_sessions_summary(
+        self,
+        *,
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+        project_id: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return await self.store.list_sessions_summary(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            project_id=project_id,
+            search=search,
+        )
+
+    async def create_project(
+        self,
+        project_id: str,
+        name: str,
+        *,
+        description: str = "",
+        tenant_id: str | None = None,
+        owner_user_id: str | None = None,
+    ) -> ProjectRecord:
+        principal = current_principal.get()
+        eff_tenant = tenant_id or (principal.tenant_id if principal else "default")
+        eff_owner = owner_user_id or (principal.user_id if principal else "anonymous")
+        return await self.store.create_project(
+            project_id=project_id,
+            name=name,
+            description=description,
+            tenant_id=eff_tenant,
+            owner_user_id=eff_owner,
+        )
+
+    async def list_projects(
+        self,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[ProjectRecord]:
+        return await self.store.list_projects(tenant_id=tenant_id)
 
     async def emit(
         self,
@@ -501,6 +564,7 @@ __all__ = [
     "EventJournal",
     "JournalStorageBackend",
     "PostgresJournalStore",
+    "ProjectRecord",
     "SQLiteJournalStore",
     "SessionRecord",
     "SessionTreeResult",

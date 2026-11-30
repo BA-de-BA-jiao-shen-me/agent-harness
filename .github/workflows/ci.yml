@@ -19,7 +19,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-      - name: Run full M1-M6 unit, integration & security red-team suite
+      - name: Run full M1-M8 unit, integration & security red-team suite
         run: pytest -v
       - name: Run Hybrid RAG & Agent Harness automated benchmarks
         run: |
@@ -37,6 +37,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
+      - name: Syntax-check embedded Zero-Node Enterprise Web UI (ES Module)
+        run: node --check ../pyharness/ui/app.js
       - name: Install frontend dependencies
         run: npm install
       - name: Build production bundle

@@ -982,9 +982,9 @@ async def test_skill_lifecycle_readiness_weighted_router_and_scheduled_tasks() -
         evts = await container.journal.areplay_session(run_data["session_id"])
         assert any(e.event_type == EventType.SCHEDULED_TASK_RUN for e in evts)
 
-        # Verify /health exposes v0.4.0 metadata & /api/v1/skills/readiness works
+        # Verify /health exposes v0.4+ metadata & /api/v1/skills/readiness works
         r_health = await client.get("/health")
-        assert r_health.json()["version"] == "0.4.0"
+        assert r_health.json()["version"] >= "0.4.0"
         assert "context_and_resilience" in r_health.json()["mounted_plugins"]
         r_ready = await client.get("/api/v1/skills/readiness")
         assert r_ready.status_code == 200

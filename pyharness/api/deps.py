@@ -277,7 +277,8 @@ class _SandboxAndToolsPlugin(HarnessPlugin):
         rt.sql_sandbox.register_tools(rt.tools)
         rt.python_sandbox.register_tools(rt.tools)
         rt.rag.register_tools(rt.tools)
-        await rt.mcp_bridge.mount_into_registry(rt.tools)
+        mounted = await rt.mcp_bridge.mount_into_registry(rt.tools)
+        rt.mcp_servers_catalog["enterprise_builtin"]["tools_mounted"] = list(mounted)
         await rt.rag.restore_from_store()
         await rt.rag.ingest_markdown(
             BUILTIN_DEMO_DOC,
@@ -349,6 +350,7 @@ class RuntimeContainer:
         admission_controller: SessionAdmissionController | None = None,
         credential_relay: CredentialRelay | None = None,
         max_inline_tool_chars: int | None = None,
+        scheduler_db_path: str | Path | None = None,
     ) -> None:
         root_dir = Path(__file__).resolve().parent.parent.parent
         self.profile = (profile or os.getenv("HARNESS_PROFILE", "enterprise")).strip().lower()
@@ -526,6 +528,17 @@ class RuntimeContainer:
         self.skill_router = SkillRouter(root_dir / "skills")
         self.mcp_server = create_builtin_enterprise_mcp_server()
         self.mcp_bridge = MCPClientBridge(server=self.mcp_server)
+        self._dynamic_mcp_bridges: list[MCPClientBridge] = []
+        self.mcp_servers_catalog: dict[str, dict[str, Any]] = {
+            "enterprise_builtin": {
+                "name": "enterprise_builtin",
+                "transport": "in_memory",
+                "endpoint": "in-memory://enterprise_builtin",
+                "namespace_prefix": "mcp_",
+                "tools_mounted": [],
+                "status": "connected",
+            }
+        }
 
         self.active_cancellations: dict[str, CancellationToken] = {}
         self.session_histories: dict[str, list[Message]] = {}
@@ -591,12 +604,67 @@ class RuntimeContainer:
             memory_store=self.memory_store,
         )
 
+        eff_sched_db: str | Path | None = (
+            scheduler_db_path
+            if scheduler_db_path is not None
+            else (os.getenv("HARNESS_SCHEDULER_DB", "").strip() or None)
+        )
         self.scheduler = ScheduledTaskManager(
             engine=self.engine,
             journal=self.journal,
             artifact_store=self.artifact_store,
             system_prompt=DEFAULT_SYSTEM_PROMPT,
+            db_path=eff_sched_db,
         )
+
+    async def register_http_mcp_server(
+        self,
+        *,
+        name: str,
+        http_endpoint: str,
+        namespace_prefix: str | None = None,
+        headers: dict[str, str] | None = None,
+        bearer_token: str | None = None,
+        http_client: Any | None = None,
+    ) -> dict[str, Any]:
+        """Dynamically connect and mount an external Streamable HTTP MCP server at runtime."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("MCP server name must not be empty.")
+        clean_endpoint = http_endpoint.strip()
+        if not clean_endpoint.startswith(("http://", "https://")):
+            raise ValueError("MCP http_endpoint must start with http:// or https://.")
+
+        prefix = (
+            namespace_prefix
+            if namespace_prefix is not None
+            else f"mcp_{clean_name.lower().replace(' ', '_')}_"
+        )
+        token_provider = (lambda: bearer_token) if bearer_token else None
+        bridge = MCPClientBridge(
+            http_endpoint=clean_endpoint,
+            namespace_prefix=prefix,
+            headers=headers,
+            token_provider=token_provider,
+            http_client=http_client,
+        )
+        try:
+            mounted = await bridge.mount_into_registry(self.tools)
+        except Exception:
+            await bridge.aclose()
+            raise
+
+        self._dynamic_mcp_bridges.append(bridge)
+        entry = {
+            "name": clean_name,
+            "transport": "streamable_http",
+            "endpoint": clean_endpoint,
+            "namespace_prefix": prefix,
+            "tools_mounted": list(mounted),
+            "status": "connected",
+        }
+        self.mcp_servers_catalog[clean_name] = entry
+        return entry
 
     @staticmethod
     def _build_llm_from_env() -> BaseLLMClient:
@@ -663,6 +731,10 @@ class RuntimeContainer:
 
     async def ashutdown(self) -> None:
         await self.plugin_context.shutdown()
+        for bridge in self._dynamic_mcp_bridges:
+            await bridge.aclose()
+        self._dynamic_mcp_bridges.clear()
+        await self.scheduler.aclose()
         await self.llm.aclose()
         await self.coordination.aclose()
         await self.journal.aclose()
@@ -675,6 +747,7 @@ class RuntimeContainer:
             self.idle_reaper._task.cancel()  # type: ignore[union-attr]
         if getattr(self.scheduler, "_bg_task", None) is not None:
             self.scheduler._bg_task.cancel()  # type: ignore[union-attr]
+        self.scheduler.close()
         self.journal.close()
         self.sql_sandbox.close()
         self.memory_store.close()

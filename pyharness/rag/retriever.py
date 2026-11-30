@@ -407,6 +407,77 @@ class HybridRAGPipeline:
         await self.dense.upsert_chunks(children, parent_batch)
         return {"parents_indexed": len(parents), "children_indexed": len(children)}
 
+    def list_documents(
+        self,
+        *,
+        tenant_id: str | None = None,
+        is_admin: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List indexed documents grouped by `doc_id` with optional tenant ACL filtering."""
+        grouped: dict[str, list[ChildChunk]] = {}
+        for chunk in self._children.values():
+            grouped.setdefault(chunk.doc_id, []).append(chunk)
+
+        docs: list[dict[str, Any]] = []
+        for doc_id, chunks in grouped.items():
+            first = chunks[0]
+            meta = dict(first.metadata)
+            doc_tenant = meta.get("tenant_id")
+            visibility = meta.get("visibility", "private")
+
+            if tenant_id is not None and not is_admin:
+                if doc_tenant != tenant_id and visibility != "public":
+                    continue
+
+            parent_ids = {c.parent_id for c in chunks}
+            docs.append(
+                {
+                    "doc_id": doc_id,
+                    "source": first.source,
+                    "tenant_id": doc_tenant,
+                    "visibility": visibility,
+                    "chunk_count": len(chunks),
+                    "parent_count": len(parent_ids),
+                    "preview": first.content[:240],
+                    "metadata": meta,
+                }
+            )
+
+        docs.sort(key=lambda d: (d["source"], d["doc_id"]))
+        return docs
+
+    async def delete_document(
+        self,
+        doc_id: str,
+        *,
+        tenant_id: str | None = None,
+        is_admin: bool = False,
+    ) -> bool:
+        """Delete a document from BM25, Parent/Child maps, and the dense VectorStore with tenant ACL enforcement."""
+        matching = [c for c in self._children.values() if c.doc_id == doc_id]
+        if not matching:
+            return False
+
+        if tenant_id is not None and not is_admin:
+            doc_tenants = {c.metadata.get("tenant_id") for c in matching}
+            visibilities = {c.metadata.get("visibility", "private") for c in matching}
+            if "public" in visibilities or any(t != tenant_id for t in doc_tenants):
+                raise PermissionError(f"Not authorized to delete document '{doc_id}'.")
+
+        cids = [c.chunk_id for c in matching]
+        self.bm25.remove_documents(cids)
+        for cid in cids:
+            self._children.pop(cid, None)
+
+        parent_ids = {c.parent_id for c in matching}
+        for pid in parent_ids:
+            self._parents.pop(pid, None)
+        for pid in [pid for pid, p in self._parents.items() if p.doc_id == doc_id]:
+            self._parents.pop(pid, None)
+
+        await self.dense.delete_by_doc_id(doc_id)
+        return True
+
     async def search(
         self,
         query: str,

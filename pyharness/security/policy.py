@@ -3,6 +3,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+import threading
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
@@ -122,8 +123,34 @@ class PolicyEngine:
         rules: list[PolicyRule] | None = None,
         default_action: PolicyAction = PolicyAction.ALLOW,
     ) -> None:
+        self._lock = threading.RLock()
         self.rules: list[PolicyRule] = list(rules or [])
         self.default_action = default_action
+
+    def list_rules(self) -> list[dict[str, Any]]:
+        """Return JSON-serializable snapshots of all currently active policy rules."""
+        with self._lock:
+            return [r.model_dump(mode="json") for r in self.rules]
+
+    def add_rule(self, rule: PolicyRule) -> PolicyRule:
+        """Hot-add a policy rule or replace an existing rule with the same `id` in place."""
+        validated = rule if isinstance(rule, PolicyRule) else PolicyRule.model_validate(rule)
+        with self._lock:
+            for idx, existing in enumerate(self.rules):
+                if existing.id == validated.id:
+                    self.rules[idx] = validated
+                    return validated
+            self.rules.append(validated)
+            return validated
+
+    def remove_rule(self, rule_id: str) -> bool:
+        """Hot-remove a policy rule by `id`, returning True if found and removed."""
+        with self._lock:
+            for idx, existing in enumerate(self.rules):
+                if existing.id == rule_id:
+                    del self.rules[idx]
+                    return True
+            return False
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> PolicyEngine:
@@ -192,7 +219,10 @@ class PolicyEngine:
         winner: PolicyRule | None = None
         winner_rank = 0
 
-        for rule in self.rules:
+        with self._lock:
+            rules_snapshot = list(self.rules)
+
+        for rule in rules_snapshot:
             if not self._rule_matches(rule, principal, tool_name, safe_args):
                 continue
 
