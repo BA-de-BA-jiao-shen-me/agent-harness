@@ -4,8 +4,14 @@
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](#quick-start)
 [![FastAPI SSE](https://img.shields.io/badge/API-FastAPI%20Streamable%20SSE-009688.svg)](#architecture)
-[![Vue 3 + TS](https://img.shields.io/badge/Web-Vue3%20%2B%20TypeScript-42b883.svg)](#architecture)
-[![Tests](https://img.shields.io/badge/Tests-37%20Passed%20(0%20Warnings)-brightgreen.svg)](#verified-benchmarks)
+[![Vue 3 + TS](https://img.shields.io/badge/Web-Zero--Node%20UI%20%2B%20Vue3%20TS-42b883.svg)](#architecture)
+[![Tests](https://img.shields.io/badge/Tests-53%20Passed%20(0%20Warnings)-brightgreen.svg)](#verified-benchmarks)
+
+<p align="center">
+  <img src="docs/pyharness_v050_showcase.png" alt="PyHarness v0.5.0 企业级双工作台实拍效果图" width="100%" />
+</p>
+
+> **100% 真实运行渲染实拍（免 Node.js / 免 Docker）**：左为 **员工对话工作台**（多会话/项目、工作区 CSV 沙箱分析、Hybrid RAG 引用、SHA-256 防篡改验签与实时 SSE 事件瀑布），右为 **企业治理管理台**（7 大控制面看板、FinOps 成本核算与四眼原则 SoD 审批队列）。本地执行 `python -m pyharness.cli serve --port 8000 --app` 即可一键打开独立桌面应用窗口。
 
 ---
 
@@ -68,16 +74,17 @@ python -m venv .venv
 
 pip install -e ".[dev]"
 
-# 1. 运行全部 37 项自动化测试与 2 套压测基准
+# 1. 运行全部 53 项自动化测试与 2 套压测基准
 pytest -v
 python eval/benchmark_rag.py
 python eval/benchmark_harness.py
 
-# 2. 启动 FastAPI 流式后端（默认免 Key 演示规划器；配置 .env 即切真实 DeepSeek/Qwen 与 enforce 鉴权）
-uvicorn pyharness.api.main:app --reload --port 8000
-# 健康与插件状态: http://127.0.0.1:8000/health
-# Prometheus 指标: http://127.0.0.1:8000/metrics
-# Swagger 文档: http://127.0.0.1:8000/docs
+# 2. 免 Node.js / 免 Docker 一键以独立桌面应用窗口启动企业双工作台（默认免 Key 演示模式；配置 .env 即切真实大模型）
+python -m pyharness.cli serve --port 8000 --app
+# 双工作台首页:     http://127.0.0.1:8000/
+# 健康与插件状态:   http://127.0.0.1:8000/health
+# Prometheus 指标:  http://127.0.0.1:8000/metrics
+# Swagger 文档:     http://127.0.0.1:8000/docs
 ```
 
 ### 方式二：Docker Compose 企业级生产一键部署（API + PostgreSQL 16 + Redis + Qdrant + Docker Sandbox Proxy + Vue 3 Web）
