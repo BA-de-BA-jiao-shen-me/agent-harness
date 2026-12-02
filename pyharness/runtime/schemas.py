@@ -44,6 +44,7 @@ class EventType(StrEnum):
     TURN_COMPLETE = "turn_complete"
     TURN_CANCELLED = "turn_cancelled"
     ERROR = "error"
+    PLUGIN_EVENT = "plugin_event"
 
 
 class TurnStatus(StrEnum):

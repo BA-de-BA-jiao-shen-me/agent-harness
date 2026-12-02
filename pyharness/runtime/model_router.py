@@ -7,8 +7,29 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, AsyncIterator
 
+import httpx
+
 from pyharness.runtime.llm_client import BaseLLMClient
 from pyharness.runtime.schemas import LLMResponse, LLMStreamChunk, Message, ToolSpec
+
+
+def _is_client_4xx_error(exc: Exception) -> bool:
+    """
+    Return True for client-side 4xx HTTP errors (`400 <= status_code < 500`, excluding 429)
+    so malformed or invalid prompts do not trip the global circuit breaker.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code if exc.response is not None else 0
+        return 400 <= status < 500 and status != 429
+    resp = getattr(exc, "response", None)
+    status_code = (
+        getattr(resp, "status_code", None)
+        if resp is not None
+        else getattr(exc, "status_code", None)
+    )
+    if isinstance(status_code, int):
+        return 400 <= status_code < 500 and status_code != 429
+    return False
 
 
 @lru_cache(maxsize=256)
@@ -76,6 +97,7 @@ class _CircuitBreakerState:
     total_failures: int = 0
     total_successes: int = 0
     open_until: float = 0.0
+    half_open_probe_in_flight: bool = False
     last_error: str | None = None
 
 
@@ -164,10 +186,23 @@ class ModelRouterLLMClient(BaseLLMClient):
         state = self._breakers[route_name]
         return state.open_until > now
 
+    def _is_half_open(self, route_name: str, now: float) -> bool:
+        state = self._breakers[route_name]
+        return state.open_until > 0.0 and state.open_until <= now
+
+    def _is_available(self, route_name: str, now: float) -> bool:
+        state = self._breakers[route_name]
+        if state.open_until > now:
+            return False
+        if state.open_until > 0.0 and state.half_open_probe_in_flight:
+            return False
+        return True
+
     def _record_success(self, route_name: str) -> None:
         state = self._breakers[route_name]
         state.failures = 0
         state.open_until = 0.0
+        state.half_open_probe_in_flight = False
         state.last_error = None
         state.total_successes += 1
 
@@ -175,6 +210,7 @@ class ModelRouterLLMClient(BaseLLMClient):
         state = self._breakers[route_name]
         state.failures += 1
         state.total_failures += 1
+        state.half_open_probe_in_flight = False
         state.last_error = f"{type(exc).__name__}: {exc}"
         if state.failures >= self.failure_threshold:
             state.open_until = time.monotonic() + self.cooldown_seconds
@@ -215,7 +251,7 @@ class ModelRouterLLMClient(BaseLLMClient):
             tier_routes = list(self._routes)
 
         now = time.monotonic()
-        healthy = [r for r in tier_routes if not self._is_open(r.name, now)]
+        healthy = [r for r in tier_routes if self._is_available(r.name, now)]
         if healthy:
             groups: dict[int, list[ModelRoute]] = {}
             for route in healthy:
@@ -225,7 +261,7 @@ class ModelRouterLLMClient(BaseLLMClient):
                 ordered_candidates.extend(self._order_priority_group(groups[priority]))
             return ordered_candidates
 
-        # All routes for this tier are open -> half-open probe fallback ordered by earliest expiry
+        # All routes for this tier are open or already probing -> fallback ordered by earliest expiry
         return sorted(
             tier_routes,
             key=lambda r: (self._breakers[r.name].open_until, r.priority),
@@ -241,7 +277,17 @@ class ModelRouterLLMClient(BaseLLMClient):
     ) -> LLMResponse:
         candidates = self._select_candidates(tier)
         last_exc: Exception | None = None
-        for route in candidates:
+        for idx, route in enumerate(candidates):
+            state = self._breakers[route.name]
+            now = time.monotonic()
+            acquired_probe = False
+            if self._is_half_open(route.name, now):
+                if state.half_open_probe_in_flight:
+                    if idx + 1 < len(candidates):
+                        continue
+                else:
+                    state.half_open_probe_in_flight = True
+                    acquired_probe = True
             try:
                 kwargs: dict[str, Any] = {}
                 if prompt_cache_key is not None and _supports_kwarg(
@@ -252,8 +298,13 @@ class ModelRouterLLMClient(BaseLLMClient):
                 self._record_success(route.name)
                 return response
             except Exception as exc:
+                if _is_client_4xx_error(exc):
+                    raise
                 self._record_failure(route.name, exc)
                 last_exc = exc
+            finally:
+                if acquired_probe:
+                    state.half_open_probe_in_flight = False
         assert last_exc is not None
         raise last_exc
 
@@ -267,7 +318,17 @@ class ModelRouterLLMClient(BaseLLMClient):
     ) -> AsyncIterator[LLMStreamChunk]:
         candidates = self._select_candidates(tier)
         last_exc: Exception | None = None
-        for route in candidates:
+        for idx, route in enumerate(candidates):
+            state = self._breakers[route.name]
+            now = time.monotonic()
+            acquired_probe = False
+            if self._is_half_open(route.name, now):
+                if state.half_open_probe_in_flight:
+                    if idx + 1 < len(candidates):
+                        continue
+                else:
+                    state.half_open_probe_in_flight = True
+                    acquired_probe = True
             yielded_any = False
             try:
                 kwargs: dict[str, Any] = {}
@@ -281,11 +342,16 @@ class ModelRouterLLMClient(BaseLLMClient):
                 self._record_success(route.name)
                 return
             except Exception as exc:
+                if _is_client_4xx_error(exc):
+                    raise
                 self._record_failure(route.name, exc)
                 if yielded_any:
                     # Cannot transparently switch routes after partial tokens were already emitted
                     raise
                 last_exc = exc
+            finally:
+                if acquired_probe:
+                    state.half_open_probe_in_flight = False
         if last_exc is not None:
             raise last_exc
 
@@ -300,16 +366,19 @@ class ModelRouterLLMClient(BaseLLMClient):
         for route in self._routes:
             state = self._breakers[route.name]
             is_open = state.open_until > now
+            is_half_open = not is_open and state.open_until > 0.0
+            breaker_state = "open" if is_open else ("half_open" if is_half_open else "closed")
             out.append(
                 {
                     "name": route.name,
                     "tier": route.tier,
                     "priority": route.priority,
                     "weight": route.weight,
-                    "state": "open" if is_open else "closed",
+                    "state": breaker_state,
                     "failures": state.failures,
                     "total_failures": state.total_failures,
                     "total_successes": state.total_successes,
+                    "half_open_probe_in_flight": state.half_open_probe_in_flight,
                     "cooldown_remaining_seconds": round(max(0.0, state.open_until - now), 2)
                     if is_open
                     else 0.0,

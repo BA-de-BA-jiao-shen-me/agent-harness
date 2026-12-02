@@ -1,9 +1,20 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { useHarnessStream } from './composables/useHarnessStream'
+import {
+  useHarnessStream,
+  type PluginAdminTab,
+  type PluginTabField,
+} from './composables/useHarnessStream'
 
 type AppView = 'chat' | 'admin'
-type AdminTab = 'overview' | 'knowledge' | 'skills' | 'security' | 'memories' | 'tasks'
+type AdminTab =
+  | 'overview'
+  | 'knowledge'
+  | 'skills'
+  | 'security'
+  | 'memories'
+  | 'tasks'
+  | 'plugins'
 
 const initialSessionId = `web_${Math.random().toString(36).slice(2, 8)}`
 const appView = ref<AppView>('chat')
@@ -44,6 +55,13 @@ const taskPromptInput = ref('')
 const taskCronInput = ref('*/30 * * * *')
 const taskRunNotice = ref('')
 
+// Dynamic Plugin Extension Tabs state
+const selectedPluginTabId = ref('')
+const pluginItems = ref<Record<string, any>[]>([])
+const pluginFormValues = ref<Record<string, any>>({})
+const pluginNotice = ref('')
+const pluginBusy = ref(false)
+
 const {
   sessionId,
   authToken,
@@ -76,6 +94,7 @@ const {
   scheduledTasks,
   policyRules,
   topicRules,
+  uiManifest,
   sendMessage,
   reconnectStream,
   cancelTurn,
@@ -115,10 +134,15 @@ const {
   fetchScheduledTasks,
   createScheduledTask,
   runScheduledTaskNow,
+  fetchUiManifest,
+  fetchPluginItems,
+  createPluginItem,
+  testPluginItem,
+  deletePluginItem,
 } = useHarnessStream(initialSessionId)
 
 const presets = [
-  'SF6 高压断路器紧急闭锁阈值是多少 MPa？',
+  'SF6 高压断路器闭锁压力阈值是多少 MPa？',
   '用 SQL 统计各区域故障数和总停机时长',
   '立即向值班群发送 INC-2026-01 高危紧急告警（测试人工审批）',
   '委派 researcher 和 analyst 子代理排查高危隐患并统计停机时长',
@@ -132,6 +156,27 @@ const adminTabs: { id: AdminTab; label: string }[] = [
   { id: 'memories', label: '🧠 长期记忆' },
   { id: 'tasks', label: '⏰ 定时任务' },
 ]
+
+const displayVersion = computed(() => {
+  const raw = uiManifest.value?.version || adminOverview.value?.version || '0.6.0'
+  const clean = String(raw).trim()
+  return clean.startsWith('v') ? clean : `v${clean}`
+})
+
+const pluginAdminTabs = computed<PluginAdminTab[]>(() => uiManifest.value?.admin_tabs || [])
+
+const visibleAdminTabs = computed<{ id: AdminTab; label: string }[]>(() => {
+  if (pluginAdminTabs.value.length > 0) {
+    return [...adminTabs, { id: 'plugins', label: `🔌 扩展插件 (${pluginAdminTabs.value.length})` }]
+  }
+  return adminTabs
+})
+
+const activePluginTab = computed<PluginAdminTab | null>(() => {
+  const tabs = pluginAdminTabs.value
+  if (!tabs.length) return null
+  return tabs.find((t) => t.id === selectedPluginTabId.value) || tabs[0]
+})
 
 const departmentUsageEntries = computed(() => {
   const byDept = adminOverview.value?.usage_summary?.by_department
@@ -153,8 +198,27 @@ watch(
   }
 )
 
+watch(
+  pluginAdminTabs,
+  (tabs) => {
+    if (!tabs.length) {
+      selectedPluginTabId.value = ''
+      pluginItems.value = []
+      if (adminTab.value === 'plugins') {
+        adminTab.value = 'overview'
+      }
+      return
+    }
+    if (!tabs.some((t) => t.id === selectedPluginTabId.value)) {
+      selectedPluginTabId.value = tabs[0].id
+      initPluginForm(tabs[0])
+    }
+  },
+  { immediate: true }
+)
+
 onMounted(async () => {
-  await Promise.all([fetchAuthMe(), fetchDemoAccounts(), fetchSessions()])
+  await Promise.all([fetchAuthMe(), fetchDemoAccounts(), fetchSessions(), fetchUiManifest()])
 })
 
 function escapeHtml(raw: string): string {
@@ -309,6 +373,205 @@ function formatTimestamp(ms?: number | null): string {
   }
 }
 
+function initPluginForm(tab: PluginAdminTab | null) {
+  const next: Record<string, any> = {}
+  if (tab && Array.isArray(tab.fields)) {
+    for (const f of tab.fields) {
+      const t = String(f.type || 'text').toLowerCase()
+      if (t === 'checkbox' || t === 'boolean' || t === 'bool') {
+        next[f.name] = f.default === true || f.default === 'true' || f.default === 1
+      } else if (Array.isArray(f.default)) {
+        next[f.name] = f.default.join(', ')
+      } else if (f.default !== undefined && f.default !== null) {
+        next[f.name] = String(f.default)
+      } else {
+        next[f.name] = ''
+      }
+    }
+  }
+  pluginFormValues.value = next
+}
+
+async function loadActivePluginItems() {
+  const tab = activePluginTab.value
+  if (!tab) {
+    pluginItems.value = []
+    return
+  }
+  pluginBusy.value = true
+  try {
+    pluginItems.value = await fetchPluginItems(tab)
+  } finally {
+    pluginBusy.value = false
+  }
+}
+
+async function selectPluginSubTab(tabId: string) {
+  selectedPluginTabId.value = tabId
+  pluginNotice.value = ''
+  initPluginForm(activePluginTab.value)
+  await loadActivePluginItems()
+}
+
+function getPluginItemId(item: Record<string, any>, tab: PluginAdminTab): string {
+  if (tab.id_field && item[tab.id_field] !== undefined && item[tab.id_field] !== null) {
+    return String(item[tab.id_field])
+  }
+  const fallback =
+    item.id ?? item.webhook_id ?? item.target_id ?? item.rule_id ?? item.key ?? item.name ?? ''
+  return String(fallback)
+}
+
+function getPluginColumns(tab: PluginAdminTab): { key: string; label: string }[] {
+  if (Array.isArray(tab.columns) && tab.columns.length > 0) {
+    return tab.columns.map((c) =>
+      typeof c === 'object' && c !== null
+        ? { key: String(c.key || ''), label: String(c.label || c.key || '') }
+        : { key: String(c), label: String(c) }
+    )
+  }
+  const cols: { key: string; label: string }[] = []
+  const seen = new Set<string>()
+  const addCol = (key: string, label: string) => {
+    if (!key || seen.has(key) || /secret|password|token/i.test(key)) return
+    seen.add(key)
+    cols.push({ key, label: label || key })
+  }
+  if (tab.id_field) addCol(tab.id_field, 'ID')
+  for (const f of tab.fields || []) {
+    addCol(f.name, f.label || f.name)
+  }
+  const first = pluginItems.value[0]
+  if (first && typeof first === 'object') {
+    for (const key of Object.keys(first)) {
+      if (cols.length >= 6) break
+      addCol(key, key)
+    }
+  }
+  if (!cols.length) cols.push({ key: 'id', label: 'ID' })
+  return cols
+}
+
+function formatPluginCell(key: string, val: any): string {
+  if (/secret|password|token/i.test(key)) {
+    return val ? '••••••' : '—'
+  }
+  if (val === null || val === undefined || val === '') return '—'
+  if (typeof val === 'boolean') return val ? '启用' : '停用'
+  if (Array.isArray(val)) return val.length ? val.join(', ') : '—'
+  if (typeof val === 'object') return JSON.stringify(val)
+  if (/_at_ms$/i.test(key)) return formatTimestamp(Number(val))
+  return String(val)
+}
+
+function isCheckboxField(field: PluginTabField): boolean {
+  const t = String(field.type || 'text').toLowerCase()
+  return t === 'checkbox' || t === 'boolean' || t === 'bool'
+}
+
+function isSelectField(field: PluginTabField): boolean {
+  return String(field.type || '').toLowerCase() === 'select' && Array.isArray(field.options)
+}
+
+function pluginOptionValue(opt: string | { value: string; label: string }): string {
+  return typeof opt === 'object' && opt !== null ? String(opt.value) : String(opt)
+}
+
+function pluginOptionLabel(opt: string | { value: string; label: string }): string {
+  return typeof opt === 'object' && opt !== null ? String(opt.label || opt.value) : String(opt)
+}
+
+function inputTypeForField(field: PluginTabField): string {
+  const t = String(field.type || 'text').toLowerCase()
+  if (t === 'password' || t === 'secret') return 'password'
+  if (t === 'url') return 'url'
+  if (t === 'number' || t === 'integer' || t === 'int' || t === 'float') return 'number'
+  return 'text'
+}
+
+function pluginSupportsTest(tab: PluginAdminTab): boolean {
+  return (
+    tab.supports_test !== false &&
+    (Boolean(tab.test_endpoint) || !tab.actions || tab.actions.includes('test'))
+  )
+}
+
+function pluginSupportsDelete(tab: PluginAdminTab): boolean {
+  return tab.supports_delete !== false && (!tab.actions || tab.actions.includes('delete'))
+}
+
+async function handleCreatePluginItem() {
+  const tab = activePluginTab.value
+  if (!tab || pluginBusy.value) return
+  const payload: Record<string, any> = {}
+  for (const field of tab.fields || []) {
+    const raw = pluginFormValues.value[field.name]
+    const t = String(field.type || 'text').toLowerCase()
+    if (isCheckboxField(field)) {
+      payload[field.name] = Boolean(raw)
+    } else if (t === 'number' || t === 'integer' || t === 'int' || t === 'float') {
+      const s = String(raw ?? '').trim()
+      if (s !== '') payload[field.name] = Number(s)
+    } else if (t === 'array' || t === 'list' || t === 'tags' || t === 'csv' || t === 'multiselect') {
+      const s = String(raw ?? '').trim()
+      payload[field.name] = s
+        ? s.split(',').map((item) => item.trim()).filter(Boolean)
+        : []
+    } else {
+      const s = String(raw ?? '').trim()
+      if (field.required && !s) {
+        pluginNotice.value = `请填写必填字段：${field.label || field.name}`
+        return
+      }
+      if (s !== '' || field.required) {
+        payload[field.name] = s
+      }
+    }
+  }
+  pluginBusy.value = true
+  pluginNotice.value = ''
+  try {
+    const ok = await createPluginItem(tab, payload)
+    if (ok) {
+      pluginNotice.value = `已成功创建 ${tab.title} 条目`
+      initPluginForm(tab)
+      await loadActivePluginItems()
+    }
+  } finally {
+    pluginBusy.value = false
+  }
+}
+
+async function handleTestPluginItem(itemId: string) {
+  const tab = activePluginTab.value
+  if (!tab || !itemId || pluginBusy.value) return
+  pluginBusy.value = true
+  pluginNotice.value = ''
+  try {
+    const res = await testPluginItem(tab, itemId)
+    pluginNotice.value = `测试 ${itemId}：${res.ok ? '成功' : '异常'} — ${res.detail}`
+    await loadActivePluginItems()
+  } finally {
+    pluginBusy.value = false
+  }
+}
+
+async function handleDeletePluginItem(itemId: string) {
+  const tab = activePluginTab.value
+  if (!tab || !itemId || pluginBusy.value) return
+  pluginBusy.value = true
+  pluginNotice.value = ''
+  try {
+    const ok = await deletePluginItem(tab, itemId)
+    if (ok) {
+      pluginNotice.value = `已删除 ${itemId}`
+      await loadActivePluginItems()
+    }
+  } finally {
+    pluginBusy.value = false
+  }
+}
+
 async function loadAdminTabData(tab: AdminTab) {
   if (tab === 'overview') {
     await fetchAdminOverview()
@@ -322,6 +585,11 @@ async function loadAdminTabData(tab: AdminTab) {
     await fetchMemories()
   } else if (tab === 'tasks') {
     await fetchScheduledTasks()
+  } else if (tab === 'plugins') {
+    if (!Object.keys(pluginFormValues.value).length) {
+      initPluginForm(activePluginTab.value)
+    }
+    await loadActivePluginItems()
   }
 }
 
@@ -397,6 +665,7 @@ async function handleApplyRawToken() {
     }
     await fetchSessions(sessionSearch.value)
     await fetchApprovalInbox()
+    await fetchUiManifest()
     showAuthModal.value = false
     if (appView.value === 'admin') {
       await loadAdminTabData(adminTab.value)
@@ -620,6 +889,7 @@ async function handleInboxAction(approvalId: string, approved: boolean) {
 function eventAccent(eventType: string): string {
   if (eventType.includes('approval')) return '#f59e0b'
   if (eventType.includes('question')) return '#06b6d4'
+  if (eventType.includes('plugin')) return '#06b6d4'
   if (eventType.includes('steered') || eventType.includes('followup')) return '#f97316'
   if (eventType.includes('artifact')) return '#22c55e'
   if (eventType.includes('branch') || eventType.includes('compaction')) return '#8b5cf6'
@@ -638,7 +908,7 @@ function eventAccent(eventType: string): string {
       <div class="brand-group">
         <div class="brand-heading">
           <h1 class="brand-title">PyHarness</h1>
-          <span class="version-pill">v0.5.0 Enterprise</span>
+          <span class="version-pill">{{ displayVersion }} Enterprise</span>
         </div>
 
         <!-- 双工作台切换器 -->
@@ -1281,7 +1551,7 @@ function eventAccent(eventType: string): string {
     <div v-else class="admin-shell">
       <div class="admin-tabs-bar">
         <button
-          v-for="tab in adminTabs"
+          v-for="tab in visibleAdminTabs"
           :key="tab.id"
           type="button"
           class="admin-tab-btn"
@@ -1802,7 +2072,7 @@ function eventAccent(eventType: string): string {
       </section>
 
       <!-- Admin Tab 6: 定时任务 -->
-      <section v-else class="panel admin-panel">
+      <section v-else-if="adminTab === 'tasks'" class="panel admin-panel">
         <div class="admin-section-head">
           <div>
             <h2 class="admin-heading">自治定时任务调度 (Cron / Interval Scheduler)</h2>
@@ -1876,6 +2146,148 @@ function eventAccent(eventType: string): string {
           </div>
         </div>
         <div v-else class="empty-hint">暂无已注册的定时任务。</div>
+      </section>
+
+      <!-- Admin Tab 7: 扩展插件 (Manifest-Driven Plugin UI Registry) -->
+      <section v-else-if="adminTab === 'plugins'" class="panel admin-panel">
+        <div class="admin-section-head">
+          <div>
+            <h2 class="admin-heading">扩展插件控制面 (Plugin UI Registry)</h2>
+            <p class="admin-sub">
+              由 <code>/api/v1/ui/manifest</code> 动态声明的已挂载企业插件管理面板，无需硬编码前端页面
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-slate"
+            :disabled="pluginBusy"
+            @click="loadActivePluginItems()"
+          >
+            ↻ 刷新
+          </button>
+        </div>
+
+        <div v-if="pluginAdminTabs.length > 1" class="plugin-subtabs">
+          <button
+            v-for="pt in pluginAdminTabs"
+            :key="pt.id"
+            type="button"
+            class="admin-tab-btn"
+            :class="{ active: activePluginTab?.id === pt.id }"
+            @click="selectPluginSubTab(pt.id)"
+          >
+            {{ pt.icon || '🧩' }} {{ pt.title }}
+          </button>
+        </div>
+
+        <div v-if="pluginNotice" class="success-banner">
+          <span>🔌 {{ pluginNotice }}</span>
+          <button type="button" class="btn btn-slate btn-xs" @click="pluginNotice = ''">
+            关闭
+          </button>
+        </div>
+
+        <template v-if="activePluginTab">
+          <div class="sub-card">
+            <div class="skill-card-head">
+              <strong>{{ activePluginTab.icon || '🧩' }} {{ activePluginTab.title }}</strong>
+              <code class="inbox-id">{{ activePluginTab.endpoint }}</code>
+            </div>
+            <div v-if="activePluginTab.subtitle" class="muted-text">
+              {{ activePluginTab.subtitle }}
+            </div>
+
+            <div v-if="activePluginTab.fields.length" class="plugin-form-grid">
+              <div
+                v-for="field in activePluginTab.fields"
+                :key="field.name"
+                class="plugin-field"
+              >
+                <label class="muted-text">{{ field.label || field.name }}</label>
+                <label v-if="isCheckboxField(field)" class="plugin-check-label">
+                  <input v-model="pluginFormValues[field.name]" type="checkbox" />
+                  <span>{{ field.description || '启用' }}</span>
+                </label>
+                <select
+                  v-else-if="isSelectField(field)"
+                  v-model="pluginFormValues[field.name]"
+                  class="branch-select"
+                >
+                  <option
+                    v-for="opt in field.options || []"
+                    :key="pluginOptionValue(opt)"
+                    :value="pluginOptionValue(opt)"
+                  >
+                    {{ pluginOptionLabel(opt) }}
+                  </option>
+                </select>
+                <input
+                  v-else
+                  v-model="pluginFormValues[field.name]"
+                  :type="inputTypeForField(field)"
+                  class="composer-input"
+                  :placeholder="field.placeholder || ''"
+                />
+              </div>
+            </div>
+
+            <div v-if="activePluginTab.fields.length" class="action-row">
+              <button
+                type="button"
+                class="btn btn-primary"
+                :disabled="pluginBusy"
+                @click="handleCreatePluginItem()"
+              >
+                + 新增 {{ activePluginTab.title }}
+              </button>
+            </div>
+          </div>
+
+          <table v-if="pluginItems.length" class="data-table">
+            <thead>
+              <tr>
+                <th v-for="col in getPluginColumns(activePluginTab)" :key="col.key">
+                  {{ col.label }}
+                </th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(item, idx) in pluginItems"
+                :key="getPluginItemId(item, activePluginTab) || idx"
+              >
+                <td v-for="col in getPluginColumns(activePluginTab)" :key="col.key">
+                  {{ formatPluginCell(col.key, item[col.key]) }}
+                </td>
+                <td>
+                  <div class="action-row">
+                    <button
+                      v-if="pluginSupportsTest(activePluginTab) && getPluginItemId(item, activePluginTab)"
+                      type="button"
+                      class="btn btn-indigo btn-xs"
+                      :disabled="pluginBusy"
+                      @click="handleTestPluginItem(getPluginItemId(item, activePluginTab))"
+                    >
+                      ▶ 测试
+                    </button>
+                    <button
+                      v-if="pluginSupportsDelete(activePluginTab) && getPluginItemId(item, activePluginTab)"
+                      type="button"
+                      class="btn btn-red btn-xs"
+                      :disabled="pluginBusy"
+                      @click="handleDeletePluginItem(getPluginItemId(item, activePluginTab))"
+                    >
+                      删除
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-else class="empty-hint">当前插件暂无已配置条目。</div>
+        </template>
+        <div v-else class="empty-hint">未检测到已声明管理台界面的扩展插件。</div>
       </section>
     </div>
 
@@ -2909,6 +3321,34 @@ function eventAccent(eventType: string): string {
 
 .task-prompt-input {
   min-width: 220px;
+}
+
+.plugin-subtabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.plugin-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.plugin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.plugin-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #e2e8f0;
+  padding: 6px 0;
+  cursor: pointer;
 }
 
 .kpi-grid {

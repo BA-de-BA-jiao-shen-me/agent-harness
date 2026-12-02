@@ -18,6 +18,7 @@ from pyharness.security.credential_relay import (
     CredentialRelay,
     CredentialRelayError,
     CredentialTarget,
+    validate_outbound_url,
 )
 from pyharness.security.guardrails import (
     DLPScrubber,
@@ -66,4 +67,5 @@ __all__ = [
     "CredentialTarget",
     "CredentialLease",
     "CredentialRelay",
+    "validate_outbound_url",
 ]

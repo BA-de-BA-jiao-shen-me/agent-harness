@@ -49,6 +49,8 @@ class EventJournal:
         )
         self._coordination = coordination
         self._subscribers: dict[str, list[asyncio.Queue[HarnessEvent]]] = {}
+        self._session_emit_locks: dict[str, asyncio.Lock] = {}
+        self._session_emit_lock_refs: dict[str, int] = {}
 
     @property
     def backend_name(self) -> str:
@@ -133,7 +135,11 @@ class EventJournal:
         )
 
     async def delete_session(self, session_id: str) -> bool:
-        return await self.store.delete_session(session_id)
+        deleted = await self.store.delete_session(session_id)
+        if self._session_emit_lock_refs.get(session_id, 0) <= 0:
+            self._session_emit_locks.pop(session_id, None)
+            self._session_emit_lock_refs.pop(session_id, None)
+        return deleted
 
     async def list_sessions_summary(
         self,
@@ -188,29 +194,46 @@ class EventJournal:
         branch_name: str | None = None,
         parent_event_id: str | None = None,
     ) -> HarnessEvent:
-        """Persist hash-chained event and fan out to local + distributed subscribers."""
+        """Persist hash-chained event and fan out to local + distributed subscribers in strict seq order."""
         principal = current_principal.get()
         eff_tenant = tenant_id or (principal.tenant_id if principal else "default")
         eff_user = user_id or (principal.user_id if principal else "anonymous")
 
-        row = await self.store.append_event(
-            session_id=session_id,
-            turn_id=turn_id,
-            event_type=event_type.value,
-            payload=payload or {},
-            tenant_id=eff_tenant,
-            user_id=eff_user,
-            branch_name=branch_name,
-            parent_event_id=parent_event_id,
+        lock = self._session_emit_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_emit_locks[session_id] = lock
+        self._session_emit_lock_refs[session_id] = (
+            self._session_emit_lock_refs.get(session_id, 0) + 1
         )
-        event = self._dict_to_event(row)
+        try:
+            async with lock:
+                row = await self.store.append_event(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    event_type=event_type.value,
+                    payload=payload or {},
+                    tenant_id=eff_tenant,
+                    user_id=eff_user,
+                    branch_name=branch_name,
+                    parent_event_id=parent_event_id,
+                )
+                event = self._dict_to_event(row)
 
-        for q in list(self._subscribers.get(session_id, [])):
-            self._enqueue_safely(q, event)
+                for q in list(self._subscribers.get(session_id, [])):
+                    self._enqueue_safely(q, event)
 
-        if self._coordination is not None:
-            await self._coordination.publish_event(session_id, event)
-        return event
+                if self._coordination is not None:
+                    await self._coordination.publish_event(session_id, event)
+                return event
+        finally:
+            remaining = self._session_emit_lock_refs.get(session_id, 1) - 1
+            if remaining <= 0:
+                self._session_emit_lock_refs.pop(session_id, None)
+                if self._session_emit_locks.get(session_id) is lock and not lock.locked():
+                    self._session_emit_locks.pop(session_id, None)
+            else:
+                self._session_emit_lock_refs[session_id] = remaining
 
     def subscribe(self, session_id: str, maxsize: int = 512) -> asyncio.Queue[HarnessEvent]:
         q: asyncio.Queue[HarnessEvent] = asyncio.Queue(maxsize=maxsize)
@@ -338,29 +361,34 @@ class EventJournal:
                 self._enqueue_safely(merged_q, ev)
 
         pump_tasks.append(asyncio.create_task(_pump_local()))
-        if self._coordination is not None:
+        use_distributed_pump = (
+            self._coordination is not None
+            and getattr(self._coordination, "backend_name", None) != "memory"
+        )
+        if use_distributed_pump:
             pump_tasks.append(asyncio.create_task(_pump_distributed()))
 
         try:
             last_seen_seq = after_seq
             historical = await self.areplay_session(session_id, after_seq=after_seq)
-            saw_terminal = False
+            latest_is_terminal = False
             for ev in historical:
                 if ev.seq > last_seen_seq:
                     last_seen_seq = ev.seq
-                    if ev.event_type in _TERMINAL_EVENTS:
-                        saw_terminal = True
+                    latest_is_terminal = ev.event_type in _TERMINAL_EVENTS
                     yield ev
 
             if not follow_if_active:
                 return
 
-            is_active = (
-                await self._coordination.is_session_active(session_id)
-                if self._coordination is not None
-                else False
-            )
-            if not is_active and (saw_terminal or historical):
+            if self._coordination is not None:
+                is_active = await self._coordination.is_session_active(session_id)
+                should_stop_early = not is_active and (latest_is_terminal or bool(historical))
+            else:
+                has_other_local_subs = len(self._subscribers.get(session_id, [])) > 1
+                should_stop_early = latest_is_terminal and not has_other_local_subs
+
+            if should_stop_early:
                 # Drain any already-buffered events without blocking if no turn is active
                 while not merged_q.empty():
                     ev = merged_q.get_nowait()
@@ -420,24 +448,46 @@ class EventJournal:
                 anchor_idx = idx
                 break
 
+        has_preserved_recent = False
         if anchor_idx is not None:
-            anchor_summary = str(events[anchor_idx].payload.get("summary") or "").strip()
+            anchor_payload = events[anchor_idx].payload or {}
+            anchor_summary = str(anchor_payload.get("summary") or "").strip()
             if anchor_summary:
                 if anchor_summary.startswith("[Incremental Context Summary]"):
                     summary_content = anchor_summary
                 else:
                     summary_content = f"[Incremental Context Summary]\n{anchor_summary}"
                 messages.append(Message(role="system", content=summary_content))
+            raw_preserved = anchor_payload.get("preserved_recent")
+            if isinstance(raw_preserved, list):
+                for item in raw_preserved:
+                    try:
+                        preserved_msg = Message.model_validate(item)
+                    except Exception:
+                        continue
+                    if preserved_msg.role != "system":
+                        messages.append(preserved_msg)
+                        has_preserved_recent = True
             effective_events = events[anchor_idx + 1 :]
         else:
             effective_events = events
 
+        dedup_first_user = has_preserved_recent
         turn_buffers: dict[str, list[str]] = {}
         for ev in effective_events:
             if ev.event_type == EventType.TURN_START:
                 user_in = str(ev.payload.get("user_input") or "")
                 if user_in:
-                    messages.append(Message(role="user", content=user_in))
+                    if (
+                        dedup_first_user
+                        and messages
+                        and messages[-1].role == "user"
+                        and messages[-1].content == user_in
+                    ):
+                        dedup_first_user = False
+                    else:
+                        dedup_first_user = False
+                        messages.append(Message(role="user", content=user_in))
                 turn_buffers[ev.turn_id] = []
             elif ev.event_type == EventType.TOKEN_DELTA:
                 chunk = str(ev.payload.get("content") or "")
@@ -449,10 +499,12 @@ class EventJournal:
                     if pending:
                         messages.append(Message(role="assistant", content=pending))
                     messages.append(Message(role="user", content=steer_text))
+                    dedup_first_user = False
             elif ev.event_type == EventType.TURN_COMPLETE:
                 assembled = "".join(turn_buffers.pop(ev.turn_id, []))
                 if assembled:
                     messages.append(Message(role="assistant", content=assembled))
+                    dedup_first_user = False
         return messages if len(messages) > 1 else None
 
     def reconstruct_messages(

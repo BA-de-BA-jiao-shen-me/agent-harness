@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+logger = logging.getLogger(__name__)
 
 VALID_SKILL_STATUSES: frozenset[str] = frozenset({"draft", "published", "deprecated"})
 
@@ -58,17 +61,71 @@ class SkillRouter:
         self.skills_dir: Path | None = Path(skills_dir) if skills_dir is not None else None
         self._skills: dict[str, SkillBundle] = {}
         self._stats: dict[str, SkillInvocationStats] = {}
+        self._status_overrides: dict[str, str] = {}
+        self._reload_errors: dict[str, str] = {}
         if self.skills_dir is not None and self.skills_dir.exists():
             self.reload()
 
     def reload(self) -> None:
-        self._skills.clear()
+        """
+        Safely reload SKILL.md bundles into a fresh dictionary with per-file error
+        isolation, preserving runtime `set_status()` overrides and keeping live
+        skills intact if any YAML file is malformed.
+        """
         if self.skills_dir is None or not self.skills_dir.exists():
             return
-        for md_file in sorted(self.skills_dir.rglob("SKILL.md")):
-            bundle = self._parse_skill_file(md_file)
-            if bundle:
-                self._skills[bundle.name] = bundle
+
+        fresh_skills: dict[str, SkillBundle] = {}
+        reload_errors: dict[str, str] = {}
+        prev_by_source = {
+            bundle.source_path: bundle
+            for bundle in self._skills.values()
+            if bundle.source_path
+        }
+
+        try:
+            skill_files = sorted(self.skills_dir.rglob("SKILL.md"))
+        except Exception as exc:
+            logger.warning(
+                "Failed to scan skills directory '%s': %s; retaining existing skills.",
+                self.skills_dir,
+                exc,
+            )
+            self._reload_errors = {str(self.skills_dir): f"{type(exc).__name__}: {exc}"}
+            return
+
+        for md_file in skill_files:
+            file_key = str(md_file)
+            try:
+                bundle = self._parse_skill_file(md_file)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to parse skill file '%s': %s; skipping malformed file.",
+                    md_file,
+                    exc,
+                )
+                reload_errors[file_key] = f"{type(exc).__name__}: {exc}"
+                # Preserve previous live bundle for this source_path if one existed
+                prev_bundle = prev_by_source.get(file_key)
+                if prev_bundle is not None:
+                    if prev_bundle.name in self._status_overrides:
+                        prev_bundle.status = self._status_overrides[prev_bundle.name]
+                    fresh_skills[prev_bundle.name] = prev_bundle
+                continue
+            if bundle is not None:
+                if bundle.name in self._status_overrides:
+                    bundle.status = self._status_overrides[bundle.name]
+                fresh_skills[bundle.name] = bundle
+
+        # Also preserve dynamically registered in-memory skills (those with empty source_path)
+        for name, existing in self._skills.items():
+            if not existing.source_path and name not in fresh_skills:
+                if name in self._status_overrides:
+                    existing.status = self._status_overrides[name]
+                fresh_skills[name] = existing
+
+        self._skills = fresh_skills
+        self._reload_errors = reload_errors
 
     @staticmethod
     def _parse_skill_file(path: Path) -> SkillBundle | None:
@@ -79,6 +136,10 @@ class SkillRouter:
         if len(parts) < 3:
             return None
         meta = yaml.safe_load(parts[1]) or {}
+        if not isinstance(meta, dict):
+            raise ValueError(
+                f"Skill frontmatter in '{path}' must be a YAML mapping, got {type(meta).__name__}."
+            )
         body = parts[2].strip()
         name = str(meta.get("name") or path.parent.name)
         raw_status = str(meta.get("status") or "published").strip().lower()
@@ -102,6 +163,8 @@ class SkillRouter:
         normalized = str(bundle.status).strip().lower()
         if normalized in VALID_SKILL_STATUSES:
             bundle.status = normalized
+        if bundle.name in self._status_overrides:
+            bundle.status = self._status_overrides[bundle.name]
         self._skills[bundle.name] = bundle
 
     def set_status(self, skill_name: str, status: str) -> SkillBundle:
@@ -119,7 +182,32 @@ class SkillRouter:
             raise KeyError(f"Unknown skill: {skill_name!r}")
         bundle = self._skills[skill_name]
         bundle.status = normalized
+        self._status_overrides[skill_name] = normalized
         return bundle
+
+    def export_status_overrides(self) -> dict[str, str]:
+        """Export runtime `set_status()` overrides for control-plane persistence."""
+        return dict(self._status_overrides)
+
+    def apply_status_overrides(self, overrides: dict[str, str]) -> dict[str, str]:
+        """Restore persisted skill status overrides and apply them to currently loaded skills."""
+        applied: dict[str, str] = {}
+        for skill_name, raw_status in dict(overrides or {}).items():
+            if not isinstance(raw_status, str):
+                continue
+            normalized = raw_status.strip().lower()
+            if normalized not in VALID_SKILL_STATUSES:
+                logger.warning(
+                    "Ignoring invalid persisted skill status override %r for '%s'.",
+                    raw_status,
+                    skill_name,
+                )
+                continue
+            self._status_overrides[skill_name] = normalized
+            if skill_name in self._skills:
+                self._skills[skill_name].status = normalized
+                applied[skill_name] = normalized
+        return applied
 
     def list_skills(self) -> list[SkillBundle]:
         return list(self._skills.values())

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -26,8 +28,8 @@ class QuotaManager:
     Distributed FinOps quota & rate-limit manager backed by `CoordinationBackend`.
 
     Enforces:
-    - Per-tenant/user sliding-window RPM rate limits.
-    - Per-principal daily token quotas and USD cost ceilings.
+    - Per-tenant/user sliding-window RPM rate limits (with colon-safe escaped keys).
+    - Per-principal daily token quotas and USD cost ceilings (fail-closed on non-positive/non-finite limits).
     - Daily usage recording and FinOps chargeback summaries.
     """
 
@@ -38,10 +40,22 @@ class QuotaManager:
         window_seconds: int = 60,
         enabled: bool = True,
     ) -> None:
+        if isinstance(rpm_limit, bool) or not isinstance(rpm_limit, int) or rpm_limit < 0:
+            raise ValueError("rpm_limit must be a non-negative integer.")
+        if (
+            isinstance(window_seconds, bool)
+            or not isinstance(window_seconds, int)
+            or window_seconds <= 0
+        ):
+            raise ValueError("window_seconds must be a positive integer.")
         self.coordination = coordination
         self.rpm_limit = rpm_limit
         self.window_seconds = window_seconds
         self.enabled = enabled
+
+    @staticmethod
+    def _escape_key_part(part: str) -> str:
+        return urllib.parse.quote(str(part), safe="")
 
     @staticmethod
     def _today_utc() -> str:
@@ -59,23 +73,34 @@ class QuotaManager:
         if not self.enabled:
             return
 
-        if self.rpm_limit > 0:
-            rate_key = f"rpm:{principal.tenant_id}:{principal.user_id}"
-            allowed, retry_after = await self.coordination.check_rate_limit(
-                rate_key,
-                self.rpm_limit,
-                self.window_seconds,
+        if self.rpm_limit <= 0:
+            raise QuotaExceededError(
+                reason=(
+                    f"Rate limit is configured to {self.rpm_limit} for user "
+                    f"'{principal.user_id}' (fail-closed)."
+                ),
+                retry_after_seconds=max(1, int(self.window_seconds)),
+                quota_type="rpm",
             )
-            if not allowed:
-                raise QuotaExceededError(
-                    reason=(
-                        f"Rate limit exceeded for user '{principal.user_id}' in tenant "
-                        f"'{principal.tenant_id}' ({self.rpm_limit} requests per "
-                        f"{self.window_seconds}s)."
-                    ),
-                    retry_after_seconds=max(1, int(retry_after)),
-                    quota_type="rpm",
-                )
+
+        safe_tenant = self._escape_key_part(principal.tenant_id)
+        safe_user = self._escape_key_part(principal.user_id)
+        rate_key = f"rpm:{safe_tenant}:{safe_user}"
+        allowed, retry_after = await self.coordination.check_rate_limit(
+            rate_key,
+            self.rpm_limit,
+            self.window_seconds,
+        )
+        if not allowed:
+            raise QuotaExceededError(
+                reason=(
+                    f"Rate limit exceeded for user '{principal.user_id}' in tenant "
+                    f"'{principal.tenant_id}' ({self.rpm_limit} requests per "
+                    f"{self.window_seconds}s)."
+                ),
+                retry_after_seconds=max(1, int(retry_after)),
+                quota_type="rpm",
+            )
 
         date_str = self._today_utc()
         usage = await self.coordination.get_daily_usage(
@@ -86,24 +111,51 @@ class QuotaManager:
         used_tokens = int(usage.get("tokens", 0))
         used_cost_usd = float(usage.get("cost_usd", 0.0))
 
-        if principal.daily_token_quota > 0 and used_tokens >= principal.daily_token_quota:
+        token_quota = principal.daily_token_quota
+        if (
+            isinstance(token_quota, bool)
+            or not isinstance(token_quota, (int, float))
+            or not math.isfinite(float(token_quota))
+            or token_quota <= 0
+        ):
+            raise QuotaExceededError(
+                reason=(
+                    f"Invalid or zero daily token quota ({token_quota!r}) for user "
+                    f"'{principal.user_id}' (fail-closed)."
+                ),
+                retry_after_seconds=self._seconds_until_utc_midnight(),
+                quota_type="daily_budget",
+            )
+        if used_tokens >= token_quota:
             raise QuotaExceededError(
                 reason=(
                     f"Daily token quota exceeded for user '{principal.user_id}' "
-                    f"({used_tokens}/{principal.daily_token_quota} tokens)."
+                    f"({used_tokens}/{token_quota} tokens)."
                 ),
                 retry_after_seconds=self._seconds_until_utc_midnight(),
                 quota_type="daily_budget",
             )
 
+        cost_limit = principal.daily_cost_limit_usd
         if (
-            principal.daily_cost_limit_usd > 0
-            and used_cost_usd >= principal.daily_cost_limit_usd
+            isinstance(cost_limit, bool)
+            or not isinstance(cost_limit, (int, float))
+            or not math.isfinite(float(cost_limit))
+            or float(cost_limit) <= 0.0
         ):
             raise QuotaExceededError(
                 reason=(
+                    f"Invalid or zero daily cost limit ({cost_limit!r}) for user "
+                    f"'{principal.user_id}' (fail-closed)."
+                ),
+                retry_after_seconds=self._seconds_until_utc_midnight(),
+                quota_type="daily_budget",
+            )
+        if not math.isfinite(used_cost_usd) or used_cost_usd >= float(cost_limit):
+            raise QuotaExceededError(
+                reason=(
                     f"Daily cost limit exceeded for user '{principal.user_id}' "
-                    f"(${used_cost_usd:.4f}/${principal.daily_cost_limit_usd:.2f})."
+                    f"(${used_cost_usd:.4f}/${float(cost_limit):.2f})."
                 ),
                 retry_after_seconds=self._seconds_until_utc_midnight(),
                 quota_type="daily_budget",
@@ -116,14 +168,16 @@ class QuotaManager:
         completion_tokens: int,
         cost_usd: float,
     ) -> None:
+        if isinstance(cost_usd, bool) or not math.isfinite(float(cost_usd)):
+            raise ValueError("cost_usd must be a finite number.")
         await self.coordination.record_daily_usage(
             date_str=self._today_utc(),
             tenant_id=principal.tenant_id,
             department=principal.department,
             user_id=principal.user_id,
-            prompt_tokens=int(prompt_tokens),
-            completion_tokens=int(completion_tokens),
-            cost_usd=float(cost_usd),
+            prompt_tokens=max(0, int(prompt_tokens)),
+            completion_tokens=max(0, int(completion_tokens)),
+            cost_usd=max(0.0, float(cost_usd)),
         )
 
     async def get_usage_report(

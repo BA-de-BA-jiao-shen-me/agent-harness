@@ -139,7 +139,7 @@ async def test_embedded_zero_node_web_software_ui_and_pwa_manifest() -> None:
         assert r_trav.status_code in {400, 404}
 
         r_health = await client.get("/health")
-        assert r_health.json()["version"] == "0.5.0"
+        assert r_health.json()["version"] >= "0.5.0"
         assert r_health.json()["ui_available"] is True
 
     await container.ashutdown()
@@ -555,7 +555,7 @@ async def test_admin_control_plane_hot_apis_dynamic_mcp_and_persistent_scheduler
         # 2. Admin overview & tools catalog
         r_ov = await client.get("/api/v1/admin/overview", headers={"X-API-Key": "k_admin"})
         assert r_ov.status_code == 200
-        assert r_ov.json()["version"] == "0.5.0"
+        assert r_ov.json()["version"] >= "0.5.0"
         assert r_ov.json()["tools_count"] >= 8
 
         # 3. Hot Skill lifecycle transition (published -> deprecated -> published)

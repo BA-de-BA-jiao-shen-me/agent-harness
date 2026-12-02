@@ -209,17 +209,19 @@ def _summarize_event_node(ev: dict[str, Any], max_len: int = 120) -> str:
 def _walk_branch_chain(
     events: list[dict[str, Any]],
     head_event_id: str | None,
+    *,
+    by_id: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    if not head_event_id or not events:
+    if not head_event_id or (not events and not by_id):
         return []
-    by_id = {str(ev["event_id"]): ev for ev in events}
-    if head_event_id not in by_id:
+    index = by_id if by_id is not None else {str(ev["event_id"]): ev for ev in events}
+    if head_event_id not in index:
         return []
     chain: list[dict[str, Any]] = []
     visited: set[str] = set()
     cur_id: str | None = head_event_id
     while cur_id is not None and cur_id not in visited:
-        ev = by_id.get(cur_id)
+        ev = index.get(cur_id)
         if ev is None:
             break
         visited.add(cur_id)
@@ -235,6 +237,8 @@ def _resolve_branch_events(
     active_branch: str,
     branches_by_name: dict[str, dict[str, Any]],
     branch_name: str | None = None,
+    *,
+    by_id: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     target = (branch_name or "").strip() or active_branch or "main"
     branch_row = branches_by_name.get(target)
@@ -242,7 +246,7 @@ def _resolve_branch_events(
         head_id = branch_row.get("head_event_id")
         if not head_id:
             return []
-        return _walk_branch_chain(all_events, str(head_id))
+        return _walk_branch_chain(all_events, str(head_id), by_id=by_id)
     # Legacy fallback when harness_branches has no entry for target yet (e.g. "main")
     return [ev for ev in all_events if str(ev.get("branch_name") or "main") == target]
 
@@ -285,11 +289,16 @@ def _build_session_tree(
         ),
     )
 
+    by_id = {str(ev["event_id"]): ev for ev in all_events}
     branch_infos: list[BranchInfo] = []
     for name in ordered_names:
         row = branches_by_name[name]
         head_id = row.get("head_event_id")
-        chain = _walk_branch_chain(all_events, str(head_id)) if head_id else []
+        chain = (
+            _walk_branch_chain(all_events, str(head_id), by_id=by_id)
+            if head_id
+            else []
+        )
         if not chain and name == "main" and head_id is None and all_events:
             chain = [
                 ev for ev in all_events if str(ev.get("branch_name") or "main") == "main"
@@ -527,150 +536,169 @@ class SQLiteJournalStore(JournalStorageBackend):
 
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS harness_sessions (
-                    session_id TEXT PRIMARY KEY,
-                    tenant_id TEXT NOT NULL DEFAULT 'default',
-                    owner_user_id TEXT NOT NULL DEFAULT 'anonymous',
-                    parent_session_id TEXT,
-                    forked_from_seq INTEGER,
-                    active_branch TEXT NOT NULL DEFAULT 'main',
-                    title TEXT NOT NULL DEFAULT '',
-                    project_id TEXT NOT NULL DEFAULT 'default',
-                    created_at_ms INTEGER NOT NULL,
-                    updated_at_ms INTEGER NOT NULL DEFAULT 0
-                )
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS harness_projects (
-                    project_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    description TEXT NOT NULL DEFAULT '',
-                    tenant_id TEXT NOT NULL DEFAULT 'default',
-                    owner_user_id TEXT NOT NULL DEFAULT 'anonymous',
-                    created_at_ms INTEGER NOT NULL
-                )
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS harness_events (
-                    event_id TEXT PRIMARY KEY,
-                    session_id TEXT NOT NULL,
-                    turn_id TEXT NOT NULL,
-                    seq INTEGER NOT NULL,
-                    event_type TEXT NOT NULL,
-                    timestamp_ms INTEGER NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    tenant_id TEXT NOT NULL DEFAULT 'default',
-                    user_id TEXT NOT NULL DEFAULT 'anonymous',
-                    prev_hash TEXT NOT NULL DEFAULT '',
-                    event_hash TEXT NOT NULL DEFAULT '',
-                    parent_event_id TEXT,
-                    branch_name TEXT NOT NULL DEFAULT 'main'
-                )
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS harness_branches (
-                    session_id TEXT NOT NULL,
-                    branch_name TEXT NOT NULL,
-                    base_event_id TEXT,
-                    head_event_id TEXT,
-                    created_at_ms INTEGER NOT NULL,
-                    PRIMARY KEY (session_id, branch_name)
-                )
-                """
-            )
-
-            # Auto-migrate legacy harness_sessions tables missing branch or metadata columns
-            session_cols = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(harness_sessions)").fetchall()
-            }
-            session_migrations = (
-                ("active_branch", "TEXT NOT NULL DEFAULT 'main'"),
-                ("title", "TEXT NOT NULL DEFAULT ''"),
-                ("project_id", "TEXT NOT NULL DEFAULT 'default'"),
-                ("updated_at_ms", "INTEGER NOT NULL DEFAULT 0"),
-            )
-            for col_name, col_ddl in session_migrations:
-                if col_name not in session_cols:
-                    self._conn.execute(
-                        f"ALTER TABLE harness_sessions ADD COLUMN {col_name} {col_ddl}"
+            try:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS harness_sessions (
+                        session_id TEXT PRIMARY KEY,
+                        tenant_id TEXT NOT NULL DEFAULT 'default',
+                        owner_user_id TEXT NOT NULL DEFAULT 'anonymous',
+                        parent_session_id TEXT,
+                        forked_from_seq INTEGER,
+                        active_branch TEXT NOT NULL DEFAULT 'main',
+                        title TEXT NOT NULL DEFAULT '',
+                        project_id TEXT NOT NULL DEFAULT 'default',
+                        event_count INTEGER NOT NULL DEFAULT 0,
+                        created_at_ms INTEGER NOT NULL,
+                        updated_at_ms INTEGER NOT NULL DEFAULT 0
                     )
-
-            # Auto-migrate legacy harness_events tables missing audit or tree columns
-            cols = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(harness_events)").fetchall()
-            }
-            added_parent_col = "parent_event_id" not in cols
-            migrations = (
-                ("tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
-                ("user_id", "TEXT NOT NULL DEFAULT 'anonymous'"),
-                ("prev_hash", "TEXT NOT NULL DEFAULT ''"),
-                ("event_hash", "TEXT NOT NULL DEFAULT ''"),
-                ("parent_event_id", "TEXT"),
-                ("branch_name", "TEXT NOT NULL DEFAULT 'main'"),
-            )
-            for col_name, col_ddl in migrations:
-                if col_name not in cols:
-                    self._conn.execute(
-                        f"ALTER TABLE harness_events ADD COLUMN {col_name} {col_ddl}"
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS harness_projects (
+                        project_id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        tenant_id TEXT NOT NULL DEFAULT 'default',
+                        owner_user_id TEXT NOT NULL DEFAULT 'anonymous',
+                        created_at_ms INTEGER NOT NULL
                     )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS harness_events (
+                        event_id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        turn_id TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        event_type TEXT NOT NULL,
+                        timestamp_ms INTEGER NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        tenant_id TEXT NOT NULL DEFAULT 'default',
+                        user_id TEXT NOT NULL DEFAULT 'anonymous',
+                        prev_hash TEXT NOT NULL DEFAULT '',
+                        event_hash TEXT NOT NULL DEFAULT '',
+                        parent_event_id TEXT,
+                        branch_name TEXT NOT NULL DEFAULT 'main'
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS harness_branches (
+                        session_id TEXT NOT NULL,
+                        branch_name TEXT NOT NULL,
+                        base_event_id TEXT,
+                        head_event_id TEXT,
+                        created_at_ms INTEGER NOT NULL,
+                        PRIMARY KEY (session_id, branch_name)
+                    )
+                    """
+                )
 
-            if added_parent_col:
-                legacy_rows = self._conn.execute(
-                    "SELECT event_id, session_id FROM harness_events ORDER BY session_id ASC, seq ASC"
-                ).fetchall()
-                prev_by_sess: dict[str, str] = {}
-                for lr in legacy_rows:
-                    sid = str(lr["session_id"])
-                    eid = str(lr["event_id"])
-                    prev_eid = prev_by_sess.get(sid)
-                    if prev_eid is not None:
+                # Auto-migrate legacy harness_sessions tables missing branch, metadata, or event_count columns
+                session_cols = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(harness_sessions)").fetchall()
+                }
+                added_event_count_col = "event_count" not in session_cols
+                session_migrations = (
+                    ("active_branch", "TEXT NOT NULL DEFAULT 'main'"),
+                    ("title", "TEXT NOT NULL DEFAULT ''"),
+                    ("project_id", "TEXT NOT NULL DEFAULT 'default'"),
+                    ("event_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("updated_at_ms", "INTEGER NOT NULL DEFAULT 0"),
+                )
+                for col_name, col_ddl in session_migrations:
+                    if col_name not in session_cols:
                         self._conn.execute(
-                            "UPDATE harness_events SET parent_event_id = ? WHERE event_id = ?",
-                            (prev_eid, eid),
+                            f"ALTER TABLE harness_sessions ADD COLUMN {col_name} {col_ddl}"
                         )
-                    prev_by_sess[sid] = eid
 
-            self._conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_events_session_seq
-                ON harness_events (session_id, seq)
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_events_session_branch
-                ON harness_events (session_id, branch_name, seq)
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_sessions_tenant_owner
-                ON harness_sessions (tenant_id, owner_user_id)
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_sessions_project
-                ON harness_sessions (project_id)
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_projects_tenant
-                ON harness_projects (tenant_id)
-                """
-            )
-            self._conn.commit()
+                if added_event_count_col:
+                    self._conn.execute(
+                        """
+                        UPDATE harness_sessions
+                        SET event_count = (
+                            SELECT COUNT(*)
+                            FROM harness_events
+                            WHERE harness_events.session_id = harness_sessions.session_id
+                        )
+                        """
+                    )
+
+                # Auto-migrate legacy harness_events tables missing audit or tree columns
+                cols = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(harness_events)").fetchall()
+                }
+                added_parent_col = "parent_event_id" not in cols
+                migrations = (
+                    ("tenant_id", "TEXT NOT NULL DEFAULT 'default'"),
+                    ("user_id", "TEXT NOT NULL DEFAULT 'anonymous'"),
+                    ("prev_hash", "TEXT NOT NULL DEFAULT ''"),
+                    ("event_hash", "TEXT NOT NULL DEFAULT ''"),
+                    ("parent_event_id", "TEXT"),
+                    ("branch_name", "TEXT NOT NULL DEFAULT 'main'"),
+                )
+                for col_name, col_ddl in migrations:
+                    if col_name not in cols:
+                        self._conn.execute(
+                            f"ALTER TABLE harness_events ADD COLUMN {col_name} {col_ddl}"
+                        )
+
+                if added_parent_col:
+                    legacy_rows = self._conn.execute(
+                        "SELECT event_id, session_id FROM harness_events ORDER BY session_id ASC, seq ASC"
+                    ).fetchall()
+                    prev_by_sess: dict[str, str] = {}
+                    for lr in legacy_rows:
+                        sid = str(lr["session_id"])
+                        eid = str(lr["event_id"])
+                        prev_eid = prev_by_sess.get(sid)
+                        if prev_eid is not None:
+                            self._conn.execute(
+                                "UPDATE harness_events SET parent_event_id = ? WHERE event_id = ?",
+                                (prev_eid, eid),
+                            )
+                        prev_by_sess[sid] = eid
+
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_events_session_seq
+                    ON harness_events (session_id, seq)
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_events_session_branch
+                    ON harness_events (session_id, branch_name, seq)
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_sessions_tenant_owner
+                    ON harness_sessions (tenant_id, owner_user_id)
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_sessions_project
+                    ON harness_sessions (project_id)
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_projects_tenant
+                    ON harness_projects (tenant_id)
+                    """
+                )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionRecord:
@@ -736,44 +764,44 @@ class SQLiteJournalStore(JournalStorageBackend):
         eff_project = explicit_project or "default"
         with self._lock:
             now_ms = int(time.time() * 1000)
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO harness_sessions
-                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
-                 active_branch, title, project_id, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, 'main', ?, ?, ?, ?)
-                """,
-                (
-                    session_id,
-                    tenant_id,
-                    owner_user_id,
-                    parent_session_id,
-                    forked_from_seq,
-                    clean_title,
-                    eff_project,
-                    now_ms,
-                    now_ms,
-                ),
-            )
-            if explicit_project is not None and explicit_project != "default":
+            with self._conn:
                 self._conn.execute(
                     """
-                    UPDATE harness_sessions
-                    SET project_id = ?, updated_at_ms = ?
-                    WHERE session_id = ? AND project_id <> ?
+                    INSERT OR IGNORE INTO harness_sessions
+                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                     active_branch, title, project_id, event_count, created_at_ms, updated_at_ms)
+                    VALUES (?, ?, ?, ?, ?, 'main', ?, ?, 0, ?, ?)
                     """,
-                    (explicit_project, now_ms, session_id, explicit_project),
+                    (
+                        session_id,
+                        tenant_id,
+                        owner_user_id,
+                        parent_session_id,
+                        forked_from_seq,
+                        clean_title,
+                        eff_project,
+                        now_ms,
+                        now_ms,
+                    ),
                 )
-            if clean_title:
-                self._conn.execute(
-                    """
-                    UPDATE harness_sessions
-                    SET title = ?, updated_at_ms = ?
-                    WHERE session_id = ? AND title = ''
-                    """,
-                    (clean_title, now_ms, session_id),
-                )
-            self._conn.commit()
+                if explicit_project is not None and explicit_project != "default":
+                    self._conn.execute(
+                        """
+                        UPDATE harness_sessions
+                        SET project_id = ?, updated_at_ms = ?
+                        WHERE session_id = ? AND project_id <> ?
+                        """,
+                        (explicit_project, now_ms, session_id, explicit_project),
+                    )
+                if clean_title:
+                    self._conn.execute(
+                        """
+                        UPDATE harness_sessions
+                        SET title = ?, updated_at_ms = ?
+                        WHERE session_id = ? AND title = ''
+                        """,
+                        (clean_title, now_ms, session_id),
+                    )
             row = self._conn.execute(
                 """
                 SELECT session_id, tenant_id, owner_user_id, parent_session_id,
@@ -886,11 +914,11 @@ class SQLiteJournalStore(JournalStorageBackend):
                 params.append(project_id.strip() or "default")
             params.append(session_id)
 
-            self._conn.execute(
-                f"UPDATE harness_sessions SET {', '.join(updates)} WHERE session_id = ?",
-                params,
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    f"UPDATE harness_sessions SET {', '.join(updates)} WHERE session_id = ?",
+                    params,
+                )
             row = self._conn.execute(
                 """
                 SELECT session_id, tenant_id, owner_user_id, parent_session_id,
@@ -920,19 +948,19 @@ class SQLiteJournalStore(JournalStorageBackend):
 
     def _delete_session_sync(self, session_id: str) -> bool:
         with self._lock:
-            cur_ev = self._conn.execute(
-                "DELETE FROM harness_events WHERE session_id = ?",
-                (session_id,),
-            )
-            self._conn.execute(
-                "DELETE FROM harness_branches WHERE session_id = ?",
-                (session_id,),
-            )
-            cur_sess = self._conn.execute(
-                "DELETE FROM harness_sessions WHERE session_id = ?",
-                (session_id,),
-            )
-            self._conn.commit()
+            with self._conn:
+                cur_ev = self._conn.execute(
+                    "DELETE FROM harness_events WHERE session_id = ?",
+                    (session_id,),
+                )
+                self._conn.execute(
+                    "DELETE FROM harness_branches WHERE session_id = ?",
+                    (session_id,),
+                )
+                cur_sess = self._conn.execute(
+                    "DELETE FROM harness_sessions WHERE session_id = ?",
+                    (session_id,),
+                )
             return (cur_ev.rowcount or 0) > 0 or (cur_sess.rowcount or 0) > 0
 
     async def delete_session(self, session_id: str) -> bool:
@@ -974,15 +1002,10 @@ class SQLiteJournalStore(JournalStorageBackend):
                     s.tenant_id,
                     s.owner_user_id,
                     s.active_branch,
-                    COALESCE(e.event_count, 0) AS event_count,
+                    COALESCE(s.event_count, 0) AS event_count,
                     s.created_at_ms,
                     COALESCE(NULLIF(s.updated_at_ms, 0), s.created_at_ms) AS effective_updated_at_ms
                 FROM harness_sessions AS s
-                LEFT JOIN (
-                    SELECT session_id, COUNT(*) AS event_count
-                    FROM harness_events
-                    GROUP BY session_id
-                ) AS e ON e.session_id = s.session_id
                 {where_sql}
                 ORDER BY COALESCE(NULLIF(s.updated_at_ms, 0), s.created_at_ms) DESC, s.session_id ASC
                 """,
@@ -1037,37 +1060,38 @@ class SQLiteJournalStore(JournalStorageBackend):
         clean_desc = str(description or "")
 
         with self._lock:
-            existing = self._conn.execute(
-                """
-                SELECT project_id, name, description, tenant_id, owner_user_id, created_at_ms
-                FROM harness_projects
-                WHERE project_id = ?
-                """,
-                (clean_pid,),
-            ).fetchone()
-            if existing is not None:
-                if str(existing["tenant_id"]) != tenant_id:
-                    raise ValueError(f"Project '{clean_pid}' already exists.")
-                self._conn.execute(
+            with self._conn:
+                existing = self._conn.execute(
                     """
-                    UPDATE harness_projects
-                    SET name = ?, description = ?
+                    SELECT project_id, name, description, tenant_id, owner_user_id, created_at_ms
+                    FROM harness_projects
                     WHERE project_id = ?
                     """,
-                    (clean_name, clean_desc, clean_pid),
-                )
-                self._conn.commit()
-            else:
-                now_ms = int(time.time() * 1000)
-                self._conn.execute(
-                    """
-                    INSERT INTO harness_projects
-                    (project_id, name, description, tenant_id, owner_user_id, created_at_ms)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (clean_pid, clean_name, clean_desc, tenant_id, owner_user_id, now_ms),
-                )
-                self._conn.commit()
+                    (clean_pid,),
+                ).fetchone()
+                if existing is not None:
+                    if str(existing["tenant_id"]) != tenant_id:
+                        raise PermissionError(
+                            f"Cross-tenant overwrite denied for project '{clean_pid}'."
+                        )
+                    self._conn.execute(
+                        """
+                        UPDATE harness_projects
+                        SET name = ?, description = ?
+                        WHERE project_id = ?
+                        """,
+                        (clean_name, clean_desc, clean_pid),
+                    )
+                else:
+                    now_ms = int(time.time() * 1000)
+                    self._conn.execute(
+                        """
+                        INSERT INTO harness_projects
+                        (project_id, name, description, tenant_id, owner_user_id, created_at_ms)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (clean_pid, clean_name, clean_desc, tenant_id, owner_user_id, now_ms),
+                    )
             row = self._conn.execute(
                 """
                 SELECT project_id, name, description, tenant_id, owner_user_id, created_at_ms
@@ -1144,65 +1168,38 @@ class SQLiteJournalStore(JournalStorageBackend):
 
         with self._lock:
             now_ms = int(time.time() * 1000)
-            self._conn.execute(
-                """
-                INSERT OR IGNORE INTO harness_sessions
-                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
-                 active_branch, title, project_id, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, NULL, NULL, 'main', '', 'default', ?, ?)
-                """,
-                (session_id, tenant_id, user_id, now_ms, now_ms),
-            )
-            if branch_name is not None and branch_name.strip():
-                eff_branch = branch_name.strip()
-            else:
-                sess_row = self._conn.execute(
-                    "SELECT active_branch FROM harness_sessions WHERE session_id = ?",
-                    (session_id,),
-                ).fetchone()
-                eff_branch = (
-                    str(sess_row["active_branch"] or "main")
-                    if sess_row is not None
-                    else "main"
-                )
-
-            branch_row = self._conn.execute(
-                """
-                SELECT head_event_id
-                FROM harness_branches
-                WHERE session_id = ? AND branch_name = ?
-                """,
-                (session_id, eff_branch),
-            ).fetchone()
-            if branch_row is None:
-                last_on_branch = self._conn.execute(
+            with self._conn:
+                self._conn.execute(
                     """
-                    SELECT event_id
-                    FROM harness_events
+                    INSERT OR IGNORE INTO harness_sessions
+                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                     active_branch, title, project_id, event_count, created_at_ms, updated_at_ms)
+                    VALUES (?, ?, ?, NULL, NULL, 'main', '', 'default', 0, ?, ?)
+                    """,
+                    (session_id, tenant_id, user_id, now_ms, now_ms),
+                )
+                if branch_name is not None and branch_name.strip():
+                    eff_branch = branch_name.strip()
+                else:
+                    sess_row = self._conn.execute(
+                        "SELECT active_branch FROM harness_sessions WHERE session_id = ?",
+                        (session_id,),
+                    ).fetchone()
+                    eff_branch = (
+                        str(sess_row["active_branch"] or "main")
+                        if sess_row is not None
+                        else "main"
+                    )
+
+                branch_row = self._conn.execute(
+                    """
+                    SELECT head_event_id
+                    FROM harness_branches
                     WHERE session_id = ? AND branch_name = ?
-                    ORDER BY seq DESC
-                    LIMIT 1
                     """,
                     (session_id, eff_branch),
                 ).fetchone()
-                branch_head: str | None = (
-                    str(last_on_branch["event_id"]) if last_on_branch is not None else None
-                )
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO harness_branches
-                    (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
-                    VALUES (?, ?, NULL, ?, ?)
-                    """,
-                    (session_id, eff_branch, branch_head, now_ms),
-                )
-            else:
-                branch_head = (
-                    str(branch_row["head_event_id"])
-                    if branch_row["head_event_id"] is not None
-                    else None
-                )
-                if branch_head is None:
+                if branch_row is None:
                     last_on_branch = self._conn.execute(
                         """
                         SELECT event_id
@@ -1213,98 +1210,127 @@ class SQLiteJournalStore(JournalStorageBackend):
                         """,
                         (session_id, eff_branch),
                     ).fetchone()
-                    if last_on_branch is not None:
-                        branch_head = str(last_on_branch["event_id"])
+                    branch_head: str | None = (
+                        str(last_on_branch["event_id"]) if last_on_branch is not None else None
+                    )
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO harness_branches
+                        (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
+                        VALUES (?, ?, NULL, ?, ?)
+                        """,
+                        (session_id, eff_branch, branch_head, now_ms),
+                    )
+                else:
+                    branch_head = (
+                        str(branch_row["head_event_id"])
+                        if branch_row["head_event_id"] is not None
+                        else None
+                    )
+                    if branch_head is None:
+                        last_on_branch = self._conn.execute(
+                            """
+                            SELECT event_id
+                            FROM harness_events
+                            WHERE session_id = ? AND branch_name = ?
+                            ORDER BY seq DESC
+                            LIMIT 1
+                            """,
+                            (session_id, eff_branch),
+                        ).fetchone()
+                        if last_on_branch is not None:
+                            branch_head = str(last_on_branch["event_id"])
 
-            eff_parent_id = parent_event_id if parent_event_id is not None else branch_head
+                eff_parent_id = parent_event_id if parent_event_id is not None else branch_head
 
-            last = self._conn.execute(
-                """
-                SELECT seq, event_hash
-                FROM harness_events
-                WHERE session_id = ?
-                ORDER BY seq DESC
-                LIMIT 1
-                """,
-                (session_id,),
-            ).fetchone()
-            if last is None:
-                seq = 1
-                prev_hash = GENESIS_HASH
-            else:
-                seq = int(last["seq"]) + 1
-                prev_hash = str(last["event_hash"] or GENESIS_HASH)
+                last = self._conn.execute(
+                    """
+                    SELECT seq, event_hash
+                    FROM harness_events
+                    WHERE session_id = ?
+                    ORDER BY seq DESC
+                    LIMIT 1
+                    """,
+                    (session_id,),
+                ).fetchone()
+                if last is None:
+                    seq = 1
+                    prev_hash = GENESIS_HASH
+                else:
+                    seq = int(last["seq"]) + 1
+                    prev_hash = str(last["event_hash"] or GENESIS_HASH)
 
-            event_id = f"evt_{uuid.uuid4().hex[:12]}"
-            event_hash = compute_event_hash(
-                prev_hash=prev_hash,
-                session_id=session_id,
-                seq=seq,
-                event_type=ev_type,
-                timestamp_ms=now_ms,
-                payload_json=payload_json,
-                tenant_id=tenant_id,
-                user_id=user_id,
-            )
-            self._conn.execute(
-                """
-                INSERT INTO harness_events
-                (event_id, session_id, turn_id, seq, event_type, timestamp_ms,
-                 payload_json, tenant_id, user_id, prev_hash, event_hash,
-                 parent_event_id, branch_name)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event_id,
-                    session_id,
-                    turn_id,
-                    seq,
-                    ev_type,
-                    now_ms,
-                    payload_json,
-                    tenant_id,
-                    user_id,
-                    prev_hash,
-                    event_hash,
-                    eff_parent_id,
-                    eff_branch,
-                ),
-            )
-            self._conn.execute(
-                """
-                UPDATE harness_branches
-                SET head_event_id = ?
-                WHERE session_id = ? AND branch_name = ?
-                """,
-                (event_id, session_id, eff_branch),
-            )
-            auto_title: str | None = None
-            if ev_type == "turn_start":
-                raw_user_input = payload_dict.get("user_input")
-                if raw_user_input is not None:
-                    cleaned_input = str(raw_user_input).strip()
-                    if cleaned_input:
-                        auto_title = cleaned_input[:60]
-            if auto_title:
+                event_id = f"evt_{uuid.uuid4().hex[:12]}"
+                event_hash = compute_event_hash(
+                    prev_hash=prev_hash,
+                    session_id=session_id,
+                    seq=seq,
+                    event_type=ev_type,
+                    timestamp_ms=now_ms,
+                    payload_json=payload_json,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                )
                 self._conn.execute(
                     """
-                    UPDATE harness_sessions
-                    SET updated_at_ms = ?,
-                        title = CASE WHEN title = '' THEN ? ELSE title END
-                    WHERE session_id = ?
+                    INSERT INTO harness_events
+                    (event_id, session_id, turn_id, seq, event_type, timestamp_ms,
+                     payload_json, tenant_id, user_id, prev_hash, event_hash,
+                     parent_event_id, branch_name)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (now_ms, auto_title, session_id),
+                    (
+                        event_id,
+                        session_id,
+                        turn_id,
+                        seq,
+                        ev_type,
+                        now_ms,
+                        payload_json,
+                        tenant_id,
+                        user_id,
+                        prev_hash,
+                        event_hash,
+                        eff_parent_id,
+                        eff_branch,
+                    ),
                 )
-            else:
                 self._conn.execute(
                     """
-                    UPDATE harness_sessions
-                    SET updated_at_ms = ?
-                    WHERE session_id = ?
+                    UPDATE harness_branches
+                    SET head_event_id = ?
+                    WHERE session_id = ? AND branch_name = ?
                     """,
-                    (now_ms, session_id),
+                    (event_id, session_id, eff_branch),
                 )
-            self._conn.commit()
+                auto_title: str | None = None
+                if ev_type == "turn_start":
+                    raw_user_input = payload_dict.get("user_input")
+                    if raw_user_input is not None:
+                        cleaned_input = str(raw_user_input).strip()
+                        if cleaned_input:
+                            auto_title = cleaned_input[:60]
+                if auto_title:
+                    self._conn.execute(
+                        """
+                        UPDATE harness_sessions
+                        SET updated_at_ms = ?,
+                            event_count = event_count + 1,
+                            title = CASE WHEN title = '' THEN ? ELSE title END
+                        WHERE session_id = ?
+                        """,
+                        (now_ms, auto_title, session_id),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE harness_sessions
+                        SET updated_at_ms = ?,
+                            event_count = event_count + 1
+                        WHERE session_id = ?
+                        """,
+                        (now_ms, session_id),
+                    )
 
         return {
             "event_id": event_id,
@@ -1425,83 +1451,151 @@ class SQLiteJournalStore(JournalStorageBackend):
                 raise ValueError(f"Target session '{new_session_id}' already exists.")
 
             source_session = self._conn.execute(
-                "SELECT session_id, title, project_id FROM harness_sessions WHERE session_id = ?",
+                "SELECT session_id, active_branch, title, project_id FROM harness_sessions WHERE session_id = ?",
                 (source_session_id,),
             ).fetchone()
+            branch_rows = self._conn.execute(
+                """
+                SELECT branch_name, base_event_id, head_event_id, created_at_ms
+                FROM harness_branches
+                WHERE session_id = ?
+                """,
+                (source_session_id,),
+            ).fetchall()
+            branches_by_name = {str(r["branch_name"]): dict(r) for r in branch_rows}
 
-            if at_seq is None:
-                source_rows = self._conn.execute(
-                    """
-                    SELECT turn_id, seq, event_type, timestamp_ms, payload_json, tenant_id, user_id
-                    FROM harness_events
-                    WHERE session_id = ?
-                    ORDER BY seq ASC
-                    """,
-                    (source_session_id,),
-                ).fetchall()
-            else:
-                source_rows = self._conn.execute(
-                    """
-                    SELECT turn_id, seq, event_type, timestamp_ms, payload_json, tenant_id, user_id
-                    FROM harness_events
-                    WHERE session_id = ? AND seq <= ?
-                    ORDER BY seq ASC
-                    """,
-                    (source_session_id, at_seq),
-                ).fetchall()
+            all_raw_rows = self._conn.execute(
+                """
+                SELECT event_id, turn_id, seq, event_type, timestamp_ms,
+                       payload_json, tenant_id, user_id, parent_event_id, branch_name
+                FROM harness_events
+                WHERE session_id = ?
+                ORDER BY seq ASC
+                """,
+                (source_session_id,),
+            ).fetchall()
 
-            if source_session is None and not source_rows:
+            if source_session is None and not all_raw_rows:
                 raise KeyError(f"Source session '{source_session_id}' not found.")
+
+            active_branch = (
+                str(_row_field(source_session, "active_branch") or "main")
+                if source_session is not None
+                else "main"
+            )
+            all_source_dicts = [dict(r) for r in all_raw_rows]
+            branch_chain = _resolve_branch_events(
+                all_source_dicts,
+                active_branch,
+                branches_by_name,
+            )
+            if at_seq is not None:
+                source_rows = [ev for ev in branch_chain if int(ev["seq"]) <= at_seq]
+            else:
+                source_rows = branch_chain
 
             effective_seq = int(source_rows[-1]["seq"]) if source_rows else (at_seq or 0)
             now_ms = int(time.time() * 1000)
-            fork_title = str(_row_field(source_session, "title") or "") if source_session is not None else ""
+            fork_title = (
+                str(_row_field(source_session, "title") or "")
+                if source_session is not None
+                else ""
+            )
             fork_project_id = (
                 str(_row_field(source_session, "project_id") or "default")
                 if source_session is not None
                 else "default"
             )
 
-            self._conn.execute(
-                """
-                INSERT INTO harness_sessions
-                (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
-                 active_branch, title, project_id, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, 'main', ?, ?, ?, ?)
-                """,
-                (
-                    new_session_id,
-                    tenant_id,
-                    owner_user_id,
-                    source_session_id,
-                    effective_seq,
-                    fork_title,
-                    fork_project_id,
-                    now_ms,
-                    now_ms,
-                ),
-            )
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO harness_sessions
+                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                     active_branch, title, project_id, event_count, created_at_ms, updated_at_ms)
+                    VALUES (?, ?, ?, ?, ?, 'main', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_session_id,
+                        tenant_id,
+                        owner_user_id,
+                        source_session_id,
+                        effective_seq,
+                        fork_title,
+                        fork_project_id,
+                        len(source_rows) + 1,
+                        now_ms,
+                        now_ms,
+                    ),
+                )
 
-            prev_hash = GENESIS_HASH
-            prev_event_id: str | None = None
-            new_seq = 0
-            for src in source_rows:
-                new_seq += 1
-                ev_id = f"evt_{uuid.uuid4().hex[:12]}"
-                ev_type = str(src["event_type"])
-                ts_ms = int(src["timestamp_ms"])
-                payload_json = str(src["payload_json"])
-                ev_tenant = tenant_id
-                ev_user = str(src["user_id"] or owner_user_id)
-                ev_hash = compute_event_hash(
+                prev_hash = GENESIS_HASH
+                prev_event_id: str | None = None
+                new_seq = 0
+                for src in source_rows:
+                    new_seq += 1
+                    ev_id = f"evt_{uuid.uuid4().hex[:12]}"
+                    ev_type = str(src["event_type"])
+                    ts_ms = int(src["timestamp_ms"])
+                    payload_json = str(src["payload_json"])
+                    ev_tenant = tenant_id
+                    ev_user = str(src["user_id"] or owner_user_id)
+                    ev_hash = compute_event_hash(
+                        prev_hash=prev_hash,
+                        session_id=new_session_id,
+                        seq=new_seq,
+                        event_type=ev_type,
+                        timestamp_ms=ts_ms,
+                        payload_json=payload_json,
+                        tenant_id=ev_tenant,
+                        user_id=ev_user,
+                    )
+                    self._conn.execute(
+                        """
+                        INSERT INTO harness_events
+                        (event_id, session_id, turn_id, seq, event_type, timestamp_ms,
+                         payload_json, tenant_id, user_id, prev_hash, event_hash,
+                         parent_event_id, branch_name)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'main')
+                        """,
+                        (
+                            ev_id,
+                            new_session_id,
+                            str(src["turn_id"]),
+                            new_seq,
+                            ev_type,
+                            ts_ms,
+                            payload_json,
+                            ev_tenant,
+                            ev_user,
+                            prev_hash,
+                            ev_hash,
+                            prev_event_id,
+                        ),
+                    )
+                    prev_hash = ev_hash
+                    prev_event_id = ev_id
+
+                # Append canonical "session_forked" lineage event chained onto the copied history
+                fork_seq = new_seq + 1
+                fork_payload_json = _canonical_payload_json(
+                    {
+                        "source_session_id": source_session_id,
+                        "forked_from_seq": effective_seq,
+                        "copied_events": len(source_rows),
+                    }
+                )
+                fork_event_id = f"evt_{uuid.uuid4().hex[:12]}"
+                fork_turn_id = f"fork_{uuid.uuid4().hex[:8]}"
+                fork_hash = compute_event_hash(
                     prev_hash=prev_hash,
                     session_id=new_session_id,
-                    seq=new_seq,
-                    event_type=ev_type,
-                    timestamp_ms=ts_ms,
-                    payload_json=payload_json,
-                    tenant_id=ev_tenant,
-                    user_id=ev_user,
+                    seq=fork_seq,
+                    event_type=SESSION_FORKED_EVENT_TYPE,
+                    timestamp_ms=now_ms,
+                    payload_json=fork_payload_json,
+                    tenant_id=tenant_id,
+                    user_id=owner_user_id,
                 )
                 self._conn.execute(
                     """
@@ -1512,76 +1606,28 @@ class SQLiteJournalStore(JournalStorageBackend):
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'main')
                     """,
                     (
-                        ev_id,
+                        fork_event_id,
                         new_session_id,
-                        str(src["turn_id"]),
-                        new_seq,
-                        ev_type,
-                        ts_ms,
-                        payload_json,
-                        ev_tenant,
-                        ev_user,
+                        fork_turn_id,
+                        fork_seq,
+                        SESSION_FORKED_EVENT_TYPE,
+                        now_ms,
+                        fork_payload_json,
+                        tenant_id,
+                        owner_user_id,
                         prev_hash,
-                        ev_hash,
+                        fork_hash,
                         prev_event_id,
                     ),
                 )
-                prev_hash = ev_hash
-                prev_event_id = ev_id
-
-            # Append canonical "session_forked" lineage event chained onto the copied history
-            fork_seq = new_seq + 1
-            fork_payload_json = _canonical_payload_json(
-                {
-                    "source_session_id": source_session_id,
-                    "forked_from_seq": effective_seq,
-                    "copied_events": len(source_rows),
-                }
-            )
-            fork_event_id = f"evt_{uuid.uuid4().hex[:12]}"
-            fork_turn_id = f"fork_{uuid.uuid4().hex[:8]}"
-            fork_hash = compute_event_hash(
-                prev_hash=prev_hash,
-                session_id=new_session_id,
-                seq=fork_seq,
-                event_type=SESSION_FORKED_EVENT_TYPE,
-                timestamp_ms=now_ms,
-                payload_json=fork_payload_json,
-                tenant_id=tenant_id,
-                user_id=owner_user_id,
-            )
-            self._conn.execute(
-                """
-                INSERT INTO harness_events
-                (event_id, session_id, turn_id, seq, event_type, timestamp_ms,
-                 payload_json, tenant_id, user_id, prev_hash, event_hash,
-                 parent_event_id, branch_name)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'main')
-                """,
-                (
-                    fork_event_id,
-                    new_session_id,
-                    fork_turn_id,
-                    fork_seq,
-                    SESSION_FORKED_EVENT_TYPE,
-                    now_ms,
-                    fork_payload_json,
-                    tenant_id,
-                    owner_user_id,
-                    prev_hash,
-                    fork_hash,
-                    prev_event_id,
-                ),
-            )
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO harness_branches
-                (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
-                VALUES (?, 'main', NULL, ?, ?)
-                """,
-                (new_session_id, fork_event_id, now_ms),
-            )
-            self._conn.commit()
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO harness_branches
+                    (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
+                    VALUES (?, 'main', NULL, ?, ?)
+                    """,
+                    (new_session_id, fork_event_id, now_ms),
+                )
 
             record = SessionRecord(
                 session_id=new_session_id,
@@ -1692,64 +1738,65 @@ class SQLiteJournalStore(JournalStorageBackend):
                     ).fetchone()
                     resolved_base = str(latest_ev["event_id"]) if latest_ev is not None else None
 
-            if sess_row is None:
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO harness_sessions
-                    (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
-                     active_branch, title, project_id, created_at_ms, updated_at_ms)
-                    VALUES (?, 'default', 'anonymous', NULL, NULL, 'main', '', 'default', ?, ?)
-                    """,
-                    (session_id, now_ms, now_ms),
-                )
-
-            if clean_name != "main":
-                main_b = self._conn.execute(
-                    "SELECT 1 FROM harness_branches WHERE session_id = ? AND branch_name = 'main'",
-                    (session_id,),
-                ).fetchone()
-                if main_b is None:
-                    last_main = self._conn.execute(
+            with self._conn:
+                if sess_row is None:
+                    self._conn.execute(
                         """
-                        SELECT event_id FROM harness_events
-                        WHERE session_id = ? AND branch_name = 'main'
-                        ORDER BY seq DESC
-                        LIMIT 1
+                        INSERT OR IGNORE INTO harness_sessions
+                        (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
+                         active_branch, title, project_id, event_count, created_at_ms, updated_at_ms)
+                        VALUES (?, 'default', 'anonymous', NULL, NULL, 'main', '', 'default', 0, ?, ?)
                         """,
+                        (session_id, now_ms, now_ms),
+                    )
+
+                if clean_name != "main":
+                    main_b = self._conn.execute(
+                        "SELECT 1 FROM harness_branches WHERE session_id = ? AND branch_name = 'main'",
                         (session_id,),
                     ).fetchone()
-                    if last_main is not None:
-                        main_created = (
-                            int(sess_row["created_at_ms"])
-                            if sess_row is not None
-                            else now_ms
-                        )
-                        self._conn.execute(
+                    if main_b is None:
+                        last_main = self._conn.execute(
                             """
-                            INSERT OR IGNORE INTO harness_branches
-                            (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
-                            VALUES (?, 'main', NULL, ?, ?)
+                            SELECT event_id FROM harness_events
+                            WHERE session_id = ? AND branch_name = 'main'
+                            ORDER BY seq DESC
+                            LIMIT 1
                             """,
-                            (session_id, str(last_main["event_id"]), main_created),
-                        )
+                            (session_id,),
+                        ).fetchone()
+                        if last_main is not None:
+                            main_created = (
+                                int(sess_row["created_at_ms"])
+                                if sess_row is not None
+                                else now_ms
+                            )
+                            self._conn.execute(
+                                """
+                                INSERT OR IGNORE INTO harness_branches
+                                (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
+                                VALUES (?, 'main', NULL, ?, ?)
+                                """,
+                                (session_id, str(last_main["event_id"]), main_created),
+                            )
 
-            self._conn.execute(
-                """
-                INSERT INTO harness_branches
-                (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (session_id, clean_name, resolved_base, resolved_base, now_ms),
-            )
-
-            if switch:
                 self._conn.execute(
-                    "UPDATE harness_sessions SET active_branch = ? WHERE session_id = ?",
-                    (clean_name, session_id),
+                    """
+                    INSERT INTO harness_branches
+                    (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (session_id, clean_name, resolved_base, resolved_base, now_ms),
                 )
-                is_active = True
-            else:
-                is_active = cur_active == clean_name
+
+                if switch:
+                    self._conn.execute(
+                        "UPDATE harness_sessions SET active_branch = ? WHERE session_id = ?",
+                        (clean_name, session_id),
+                    )
+                    is_active = True
+                else:
+                    is_active = cur_active == clean_name
 
             event_count = 0
             if resolved_base is not None:
@@ -1767,8 +1814,6 @@ class SQLiteJournalStore(JournalStorageBackend):
                     for r in ev_rows
                 ]
                 event_count = len(_walk_branch_chain(light_events, resolved_base))
-
-            self._conn.commit()
 
         return BranchInfo(
             branch_name=clean_name,
@@ -1817,50 +1862,51 @@ class SQLiteJournalStore(JournalStorageBackend):
                 (session_id, target),
             ).fetchone()
 
-            if branch_row is None:
-                if target != "main":
-                    raise KeyError(
-                        f"Branch '{target}' not found in session '{session_id}'."
+            with self._conn:
+                if branch_row is None:
+                    if target != "main":
+                        raise KeyError(
+                            f"Branch '{target}' not found in session '{session_id}'."
+                        )
+                    last_main = self._conn.execute(
+                        """
+                        SELECT event_id FROM harness_events
+                        WHERE session_id = ? AND branch_name = 'main'
+                        ORDER BY seq DESC
+                        LIMIT 1
+                        """,
+                        (session_id,),
+                    ).fetchone()
+                    base_id: str | None = None
+                    head_id: str | None = (
+                        str(last_main["event_id"]) if last_main is not None else None
                     )
-                last_main = self._conn.execute(
-                    """
-                    SELECT event_id FROM harness_events
-                    WHERE session_id = ? AND branch_name = 'main'
-                    ORDER BY seq DESC
-                    LIMIT 1
-                    """,
-                    (session_id,),
-                ).fetchone()
-                base_id: str | None = None
-                head_id: str | None = (
-                    str(last_main["event_id"]) if last_main is not None else None
-                )
-                created_ms = int(sess_row["created_at_ms"])
-                self._conn.execute(
-                    """
-                    INSERT OR IGNORE INTO harness_branches
-                    (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
-                    VALUES (?, 'main', NULL, ?, ?)
-                    """,
-                    (session_id, head_id, created_ms),
-                )
-            else:
-                base_id = (
-                    str(branch_row["base_event_id"])
-                    if branch_row["base_event_id"] is not None
-                    else None
-                )
-                head_id = (
-                    str(branch_row["head_event_id"])
-                    if branch_row["head_event_id"] is not None
-                    else None
-                )
-                created_ms = int(branch_row["created_at_ms"])
+                    created_ms = int(sess_row["created_at_ms"])
+                    self._conn.execute(
+                        """
+                        INSERT OR IGNORE INTO harness_branches
+                        (session_id, branch_name, base_event_id, head_event_id, created_at_ms)
+                        VALUES (?, 'main', NULL, ?, ?)
+                        """,
+                        (session_id, head_id, created_ms),
+                    )
+                else:
+                    base_id = (
+                        str(branch_row["base_event_id"])
+                        if branch_row["base_event_id"] is not None
+                        else None
+                    )
+                    head_id = (
+                        str(branch_row["head_event_id"])
+                        if branch_row["head_event_id"] is not None
+                        else None
+                    )
+                    created_ms = int(branch_row["created_at_ms"])
 
-            self._conn.execute(
-                "UPDATE harness_sessions SET active_branch = ? WHERE session_id = ?",
-                (target, session_id),
-            )
+                self._conn.execute(
+                    "UPDATE harness_sessions SET active_branch = ? WHERE session_id = ?",
+                    (target, session_id),
+                )
 
             event_count = 0
             if head_id is not None:
@@ -1878,8 +1924,6 @@ class SQLiteJournalStore(JournalStorageBackend):
                     for r in ev_rows
                 ]
                 event_count = len(_walk_branch_chain(light_events, head_id))
-
-            self._conn.commit()
 
         return BranchInfo(
             branch_name=target,
@@ -2010,21 +2054,20 @@ class PostgresJournalStore(JournalStorageBackend):
         return "postgres"
 
     async def connect(self) -> Any:
-        if self._pool is None:
-            try:
-                import asyncpg  # type: ignore[import-not-found]
-            except ImportError as exc:
-                raise RuntimeError(
-                    "PostgresJournalStore requires 'asyncpg' (`pip install asyncpg>=0.29.0`)."
-                ) from exc
-            self._pool = await asyncpg.create_pool(
-                self.database_url,
-                min_size=self._min_size,
-                max_size=self._max_size,
-            )
-
-        if not self._schema_initialized:
+        if self._pool is None or not self._schema_initialized:
             async with self._init_lock:
+                if self._pool is None:
+                    try:
+                        import asyncpg  # type: ignore[import-not-found]
+                    except ImportError as exc:
+                        raise RuntimeError(
+                            "PostgresJournalStore requires 'asyncpg' (`pip install asyncpg>=0.29.0`)."
+                        ) from exc
+                    self._pool = await asyncpg.create_pool(
+                        self.database_url,
+                        min_size=self._min_size,
+                        max_size=self._max_size,
+                    )
                 if not self._schema_initialized:
                     await self._init_schema()
                     self._schema_initialized = True
@@ -2044,6 +2087,7 @@ class PostgresJournalStore(JournalStorageBackend):
                     active_branch TEXT NOT NULL DEFAULT 'main',
                     title TEXT NOT NULL DEFAULT '',
                     project_id TEXT NOT NULL DEFAULT 'default',
+                    event_count INTEGER NOT NULL DEFAULT 0,
                     created_at_ms BIGINT NOT NULL,
                     updated_at_ms BIGINT NOT NULL DEFAULT 0
                 )
@@ -2103,7 +2147,21 @@ class PostgresJournalStore(JournalStorageBackend):
                 "ALTER TABLE harness_sessions ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'default'"
             )
             await conn.execute(
+                "ALTER TABLE harness_sessions ADD COLUMN IF NOT EXISTS event_count INTEGER NOT NULL DEFAULT 0"
+            )
+            await conn.execute(
                 "ALTER TABLE harness_sessions ADD COLUMN IF NOT EXISTS updated_at_ms BIGINT NOT NULL DEFAULT 0"
+            )
+            await conn.execute(
+                """
+                UPDATE harness_sessions
+                SET event_count = (
+                    SELECT COUNT(*)
+                    FROM harness_events
+                    WHERE harness_events.session_id = harness_sessions.session_id
+                )
+                WHERE event_count = 0
+                """
             )
             await conn.execute(
                 "ALTER TABLE harness_events ADD COLUMN IF NOT EXISTS parent_event_id TEXT"
@@ -2213,8 +2271,8 @@ class PostgresJournalStore(JournalStorageBackend):
                 """
                 INSERT INTO harness_sessions
                 (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
-                 active_branch, title, project_id, created_at_ms, updated_at_ms)
-                VALUES ($1, $2, $3, $4, $5, 'main', $6, $7, $8, $9)
+                 active_branch, title, project_id, event_count, created_at_ms, updated_at_ms)
+                VALUES ($1, $2, $3, $4, $5, 'main', $6, $7, 0, $8, $9)
                 ON CONFLICT (session_id) DO NOTHING
                 """,
                 session_id,
@@ -2418,15 +2476,10 @@ class PostgresJournalStore(JournalStorageBackend):
                     s.tenant_id,
                     s.owner_user_id,
                     s.active_branch,
-                    COALESCE(e.event_count, 0) AS event_count,
+                    COALESCE(s.event_count, 0) AS event_count,
                     s.created_at_ms,
                     COALESCE(NULLIF(s.updated_at_ms, 0), s.created_at_ms) AS effective_updated_at_ms
                 FROM harness_sessions AS s
-                LEFT JOIN (
-                    SELECT session_id, COUNT(*) AS event_count
-                    FROM harness_events
-                    GROUP BY session_id
-                ) AS e ON e.session_id = s.session_id
                 {where_sql}
                 ORDER BY COALESCE(NULLIF(s.updated_at_ms, 0), s.created_at_ms) DESC, s.session_id ASC
                 """,
@@ -2478,7 +2531,9 @@ class PostgresJournalStore(JournalStorageBackend):
                 )
                 if existing is not None:
                     if str(existing["tenant_id"]) != tenant_id:
-                        raise ValueError(f"Project '{clean_pid}' already exists.")
+                        raise PermissionError(
+                            f"Cross-tenant overwrite denied for project '{clean_pid}'."
+                        )
                     await conn.execute(
                         """
                         UPDATE harness_projects
@@ -2563,8 +2618,8 @@ class PostgresJournalStore(JournalStorageBackend):
                     """
                     INSERT INTO harness_sessions
                     (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
-                     active_branch, title, project_id, created_at_ms, updated_at_ms)
-                    VALUES ($1, $2, $3, NULL, NULL, 'main', '', 'default', $4, $5)
+                     active_branch, title, project_id, event_count, created_at_ms, updated_at_ms)
+                    VALUES ($1, $2, $3, NULL, NULL, 'main', '', 'default', 0, $4, $5)
                     ON CONFLICT (session_id) DO NOTHING
                     """,
                     session_id,
@@ -2717,6 +2772,7 @@ class PostgresJournalStore(JournalStorageBackend):
                         """
                         UPDATE harness_sessions
                         SET updated_at_ms = $1,
+                            event_count = event_count + 1,
                             title = CASE WHEN title = '' THEN $2 ELSE title END
                         WHERE session_id = $3
                         """,
@@ -2728,7 +2784,8 @@ class PostgresJournalStore(JournalStorageBackend):
                     await conn.execute(
                         """
                         UPDATE harness_sessions
-                        SET updated_at_ms = $1
+                        SET updated_at_ms = $1,
+                            event_count = event_count + 1
                         WHERE session_id = $2
                         """,
                         now_ms,
@@ -2845,33 +2902,48 @@ class PostgresJournalStore(JournalStorageBackend):
                     raise ValueError(f"Target session '{new_session_id}' already exists.")
 
                 source_session = await conn.fetchrow(
-                    "SELECT session_id, title, project_id FROM harness_sessions WHERE session_id = $1",
+                    "SELECT session_id, active_branch, title, project_id FROM harness_sessions WHERE session_id = $1",
                     source_session_id,
                 )
-                if at_seq is None:
-                    source_rows = await conn.fetch(
-                        """
-                        SELECT turn_id, seq, event_type, timestamp_ms, payload_json, tenant_id, user_id
-                        FROM harness_events
-                        WHERE session_id = $1
-                        ORDER BY seq ASC
-                        """,
-                        source_session_id,
-                    )
-                else:
-                    source_rows = await conn.fetch(
-                        """
-                        SELECT turn_id, seq, event_type, timestamp_ms, payload_json, tenant_id, user_id
-                        FROM harness_events
-                        WHERE session_id = $1 AND seq <= $2
-                        ORDER BY seq ASC
-                        """,
-                        source_session_id,
-                        at_seq,
-                    )
+                branch_rows = await conn.fetch(
+                    """
+                    SELECT branch_name, base_event_id, head_event_id, created_at_ms
+                    FROM harness_branches
+                    WHERE session_id = $1
+                    """,
+                    source_session_id,
+                )
+                branches_by_name = {str(r["branch_name"]): dict(r) for r in branch_rows}
 
-                if source_session is None and not source_rows:
+                all_raw_rows = await conn.fetch(
+                    """
+                    SELECT event_id, turn_id, seq, event_type, timestamp_ms,
+                           payload_json, tenant_id, user_id, parent_event_id, branch_name
+                    FROM harness_events
+                    WHERE session_id = $1
+                    ORDER BY seq ASC
+                    """,
+                    source_session_id,
+                )
+
+                if source_session is None and not all_raw_rows:
                     raise KeyError(f"Source session '{source_session_id}' not found.")
+
+                active_branch = (
+                    str(_row_field(source_session, "active_branch") or "main")
+                    if source_session is not None
+                    else "main"
+                )
+                all_source_dicts = [dict(r) for r in all_raw_rows]
+                branch_chain = _resolve_branch_events(
+                    all_source_dicts,
+                    active_branch,
+                    branches_by_name,
+                )
+                if at_seq is not None:
+                    source_rows = [ev for ev in branch_chain if int(ev["seq"]) <= at_seq]
+                else:
+                    source_rows = branch_chain
 
                 effective_seq = int(source_rows[-1]["seq"]) if source_rows else (at_seq or 0)
                 now_ms = int(time.time() * 1000)
@@ -2890,8 +2962,8 @@ class PostgresJournalStore(JournalStorageBackend):
                     """
                     INSERT INTO harness_sessions
                     (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
-                     active_branch, title, project_id, created_at_ms, updated_at_ms)
-                    VALUES ($1, $2, $3, $4, $5, 'main', $6, $7, $8, $9)
+                     active_branch, title, project_id, event_count, created_at_ms, updated_at_ms)
+                    VALUES ($1, $2, $3, $4, $5, 'main', $6, $7, $8, $9, $10)
                     """,
                     new_session_id,
                     tenant_id,
@@ -2900,6 +2972,7 @@ class PostgresJournalStore(JournalStorageBackend):
                     effective_seq,
                     fork_title,
                     fork_project_id,
+                    len(source_rows) + 1,
                     now_ms,
                     now_ms,
                 )
@@ -3108,8 +3181,8 @@ class PostgresJournalStore(JournalStorageBackend):
                         """
                         INSERT INTO harness_sessions
                         (session_id, tenant_id, owner_user_id, parent_session_id, forked_from_seq,
-                         active_branch, title, project_id, created_at_ms, updated_at_ms)
-                        VALUES ($1, 'default', 'anonymous', NULL, NULL, 'main', '', 'default', $2, $3)
+                         active_branch, title, project_id, event_count, created_at_ms, updated_at_ms)
+                        VALUES ($1, 'default', 'anonymous', NULL, NULL, 'main', '', 'default', 0, $2, $3)
                         ON CONFLICT (session_id) DO NOTHING
                         """,
                         session_id,

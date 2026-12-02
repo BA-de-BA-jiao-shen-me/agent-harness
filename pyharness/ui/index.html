@@ -37,7 +37,7 @@
           </svg>
           <div class="brand-text">
             <span class="brand-name">PyHarness</span>
-            <span id="header-version-badge" class="badge badge-indigo">v0.5.0</span>
+            <span id="header-version-badge" class="badge badge-indigo">v0.6.0</span>
           </div>
           <span id="header-mode-pill" class="badge badge-slate hide-sm" title="当前运行时模式">enterprise</span>
         </div>
@@ -112,7 +112,7 @@
         <div class="chat-toolbar">
           <div class="toolbar-left">
             <div class="session-heading">
-              <h1 id="active-session-title" class="session-title" title="点击右侧铅笔可重命名">新对话</h1>
+              <h1 id="active-session-title" class="session-title" title="可在左侧会话列表重命名当前会话">新对话</h1>
               <span id="active-session-id" class="mono-chip" title="当前 Session ID">sess_new</span>
               <span id="audit-status-chip" class="badge hidden"></span>
             </div>
@@ -287,6 +287,7 @@
             <span class="tab-label">定时自治任务</span>
             <span id="tab-badge-tasks" class="count-pill pill-slate hidden">0</span>
           </button>
+          <div id="admin-plugin-tabs" class="admin-plugin-tabs hidden" aria-label="扩展插件分区"></div>
         </nav>
 
         <div class="admin-nav-footer">
@@ -359,11 +360,29 @@
               <h4>直接输入 JWT / API-Key</h4>
               <div class="form-group">
                 <label for="raw-token-input">Token（eyJ 开头自动使用 Bearer，其余使用 X-API-Key）</label>
-                <textarea id="raw-token-input" class="text-input" rows="3" placeholder="粘贴 eyJ... 或 API Key"></textarea>
+                <div class="password-input-wrap">
+                  <input
+                    type="password"
+                    id="raw-token-input"
+                    class="text-input"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="粘贴 eyJ... 或 API Key"
+                  />
+                  <button
+                    type="button"
+                    id="btn-toggle-token-vis"
+                    class="btn btn-ghost btn-xs password-toggle-btn"
+                    title="显示或隐藏凭证"
+                    aria-label="显示或隐藏凭证"
+                  >
+                    显示
+                  </button>
+                </div>
               </div>
               <div class="btn-row">
                 <button type="submit" class="btn btn-secondary">保存并应用</button>
-                <button type="button" id="btn-logout-token" class="btn btn-danger-ghost">清除本地凭证</button>
+                <button type="button" id="btn-logout-token" class="btn btn-danger-ghost">退出并清除凭证</button>
               </div>
             </form>
           </div>

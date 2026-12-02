@@ -5,7 +5,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](#quick-start)
 [![FastAPI SSE](https://img.shields.io/badge/API-FastAPI%20Streamable%20SSE-009688.svg)](#architecture)
 [![Vue 3 + TS](https://img.shields.io/badge/Web-Zero--Node%20UI%20%2B%20Vue3%20TS-42b883.svg)](#architecture)
-[![Tests](https://img.shields.io/badge/Tests-53%20Passed%20(0%20Warnings)-brightgreen.svg)](#verified-benchmarks)
+[![Tests](https://img.shields.io/badge/Tests-63%20Passed%20(0%20Warnings)-brightgreen.svg)](#verified-benchmarks)
 
 <p align="center">
   <img src="docs/pyharness_v050_showcase.png" alt="PyHarness v0.5.0 企业级双工作台实拍效果图" width="100%" />

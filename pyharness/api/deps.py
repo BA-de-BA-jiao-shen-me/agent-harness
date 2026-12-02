@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 from pathlib import Path
 from typing import Any
 
-from pyharness.core import HarnessPlugin, PluginContext
+from pyharness.core import (
+    ControlPlaneStore,
+    HarnessPlugin,
+    PluginContext,
+    SQLiteControlPlaneStore,
+    discover_entrypoint_plugins,
+)
 from pyharness.infra import (
     CoordinationBackend,
     TelemetryRecorder,
@@ -62,10 +70,13 @@ from pyharness.security import (
     CredentialRelay,
     GuardrailHook,
     PolicyEngine,
+    PolicyRule,
     QuotaManager,
     current_principal,
 )
 from pyharness.skills import SkillRouter
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are PyHarness, an enterprise AI assistant with Hybrid RAG, MCP tools, "
@@ -146,7 +157,7 @@ class DemoSmartRouterLLM(BaseLLMClient):
                     arguments={"task": "核查当前高危运维隐患与安全规程", "profile": "researcher"},
                 )
             )
-        elif any(k in q for k in ("告警", "紧急", "alert", "删", "drop", "delete")):
+        elif any(k in q for k in ("告警", "紧急告警", "发送告警", "紧急通知", "alert", "删", "drop", "delete")):
             reasoning = "检测到高危外部告警意图，调用 MCP 高危工具触发 Human-in-the-Loop 审批。"
             calls.append(
                 ToolCall(
@@ -258,6 +269,8 @@ class _ContextAndResiliencePlugin(HarnessPlugin):
         ctx.provide("scheduler", rt.scheduler)
 
         rt.idle_reaper.start()
+        if os.getenv("HARNESS_SCHEDULER_AUTOSTART", "true").strip().lower() not in {"false", "0", "no"}:
+            rt.scheduler.start()
         ctx.effect(rt.idle_reaper.stop)
         ctx.effect(rt.scheduler.stop)
         ctx.effect(rt.artifact_store.aclose)
@@ -351,10 +364,19 @@ class RuntimeContainer:
         credential_relay: CredentialRelay | None = None,
         max_inline_tool_chars: int | None = None,
         scheduler_db_path: str | Path | None = None,
+        control_plane_store: ControlPlaneStore | None = None,
+        control_plane_db_path: str | Path | None = None,
+        extra_plugins: list[HarnessPlugin] | None = None,
+        discover_plugins: bool = False,
+        include_builtin_webhook_plugin: bool = True,
     ) -> None:
         root_dir = Path(__file__).resolve().parent.parent.parent
         self.profile = (profile or os.getenv("HARNESS_PROFILE", "enterprise")).strip().lower()
         self.plugin_context = PluginContext(profile=self.profile)
+        self._extra_plugins: list[HarnessPlugin] = list(extra_plugins or [])
+        self._discover_plugins = discover_plugins
+        self._include_builtin_webhook_plugin = include_builtin_webhook_plugin
+        self._startup_lock = asyncio.Lock()
 
         db_path = os.getenv("HARNESS_JOURNAL_DB", ":memory:")
         database_url = os.getenv("DATABASE_URL", "").strip() or None
@@ -363,11 +385,29 @@ class RuntimeContainer:
         qdrant_collection = os.getenv("QDRANT_COLLECTION", "pyharness_chunks").strip()
         sandbox_mode = os.getenv("HARNESS_SANDBOX_PROVIDER", "auto").strip()
 
-        # 1. Identity, Telemetry, Credential Relay & Coordination
-        self.auth_manager: AuthManager = auth_manager or AuthManager.from_env()
+        # 1. Identity, Telemetry, Credential Relay, Coordination & Persistent Control Plane
         self.telemetry = TelemetryRecorder(service_name="pyharness")
         self.coordination: CoordinationBackend = coordination or create_coordination_backend(redis_url)
+        if auth_manager is not None:
+            self.auth_manager = auth_manager
+            if getattr(self.auth_manager, "coordination", None) is None:
+                self.auth_manager.coordination = self.coordination
+        else:
+            self.auth_manager = AuthManager.from_env(coordination=self.coordination)
         self.credential_relay: CredentialRelay = credential_relay or CredentialRelay()
+
+        if control_plane_store is not None:
+            self.control_plane_store: ControlPlaneStore = control_plane_store
+        else:
+            cp_db = (
+                control_plane_db_path
+                if control_plane_db_path is not None
+                else (os.getenv("HARNESS_CONTROL_PLANE_DB", ":memory:").strip() or ":memory:")
+            )
+            self.control_plane_store = SQLiteControlPlaneStore(
+                db_path=cp_db,
+                coordination=self.coordination,
+            )
 
         allow_self_env = os.getenv("HARNESS_APPROVAL_ALLOW_SELF", "").strip().lower()
         if enforce_four_eyes is not None:
@@ -379,7 +419,7 @@ class RuntimeContainer:
         else:
             sod_enabled = self.auth_manager.mode == "enforce"
 
-        # 2. Durable Hash-Chained Tree EventJournal & Governance Brokers
+        # 2. Durable Hash-Chained Tree EventJournal & Multi-Pod Governance Brokers
         self.journal = EventJournal(
             db_path=db_path,
             coordination=self.coordination,
@@ -390,9 +430,10 @@ class RuntimeContainer:
             coordination=self.coordination,
             enforce_four_eyes=sod_enabled,
         )
-        self.steering_queue = TurnSteeringQueue()
+        self.steering_queue = TurnSteeringQueue(coordination=self.coordination)
         self.question_broker = UserQuestionBroker(
-            default_timeout_seconds=float(os.getenv("HARNESS_QUESTION_TIMEOUT", "120"))
+            default_timeout_seconds=float(os.getenv("HARNESS_QUESTION_TIMEOUT", "120")),
+            coordination=self.coordination,
         )
 
         # 3. Dynamic Policy Engine (ACP), Guardrails, Topic Guard & FinOps Quota
@@ -528,7 +569,7 @@ class RuntimeContainer:
         self.skill_router = SkillRouter(root_dir / "skills")
         self.mcp_server = create_builtin_enterprise_mcp_server()
         self.mcp_bridge = MCPClientBridge(server=self.mcp_server)
-        self._dynamic_mcp_bridges: list[MCPClientBridge] = []
+        self._dynamic_mcp_bridges: dict[str, MCPClientBridge] = {}
         self.mcp_servers_catalog: dict[str, dict[str, Any]] = {
             "enterprise_builtin": {
                 "name": "enterprise_builtin",
@@ -550,15 +591,8 @@ class RuntimeContainer:
             or SessionAdmissionController(
                 max_global_active_turns=int(os.getenv("HARNESS_MAX_GLOBAL_TURNS", "64")),
                 max_tenant_active_turns=int(os.getenv("HARNESS_MAX_TENANT_TURNS", "16")),
+                coordination=self.coordination,
             )
-        )
-        self.idle_reaper = RuntimeIdleReaper(
-            self.session_histories,
-            idle_ttl_seconds=float(os.getenv("HARNESS_IDLE_TTL_SECONDS", "1800")),
-            sweep_interval_seconds=float(os.getenv("HARNESS_REAP_INTERVAL_SECONDS", "60")),
-            steering_queue=self.steering_queue,
-            credential_relay=self.credential_relay,
-            active_sessions_getter=self.admission_controller.active_sessions,
         )
 
         # 7. Multi-Model Router (Weighted Canary + Failover + Fast Tier)
@@ -581,6 +615,20 @@ class RuntimeContainer:
             approval_broker=self.approval_broker,
             policy_engine=self.policy_engine,
             telemetry=self.telemetry,
+        )
+
+        def _on_evict_idle_session(sid: str) -> None:
+            self.python_sandbox.clear_workspace(sid)
+            self.subagent_manager.clear_session_histories(sid)
+
+        self.idle_reaper = RuntimeIdleReaper(
+            self.session_histories,
+            idle_ttl_seconds=float(os.getenv("HARNESS_IDLE_TTL_SECONDS", "1800")),
+            sweep_interval_seconds=float(os.getenv("HARNESS_REAP_INTERVAL_SECONDS", "60")),
+            steering_queue=self.steering_queue,
+            credential_relay=self.credential_relay,
+            active_sessions_getter=self.admission_controller.active_sessions,
+            on_evict_session=_on_evict_idle_session,
         )
 
         self.engine = AgentHarnessEngine(
@@ -626,6 +674,7 @@ class RuntimeContainer:
         headers: dict[str, str] | None = None,
         bearer_token: str | None = None,
         http_client: Any | None = None,
+        allow_private_ips: bool = False,
     ) -> dict[str, Any]:
         """Dynamically connect and mount an external Streamable HTTP MCP server at runtime."""
         clean_name = name.strip()
@@ -641,12 +690,16 @@ class RuntimeContainer:
             else f"mcp_{clean_name.lower().replace(' ', '_')}_"
         )
         token_provider = (lambda: bearer_token) if bearer_token else None
+        # Allow mock/in-memory test HTTP clients without requiring live public DNS
+        effective_allow_private = allow_private_ips or (http_client is not None)
         bridge = MCPClientBridge(
             http_endpoint=clean_endpoint,
             namespace_prefix=prefix,
             headers=headers,
             token_provider=token_provider,
             http_client=http_client,
+            allow_private_ips=effective_allow_private,
+            allow_tool_overwrite=(clean_name in self._dynamic_mcp_bridges),
         )
         try:
             mounted = await bridge.mount_into_registry(self.tools)
@@ -654,7 +707,10 @@ class RuntimeContainer:
             await bridge.aclose()
             raise
 
-        self._dynamic_mcp_bridges.append(bridge)
+        previous = self._dynamic_mcp_bridges.pop(clean_name, None)
+        if previous is not None:
+            await previous.aclose()
+        self._dynamic_mcp_bridges[clean_name] = bridge
         entry = {
             "name": clean_name,
             "transport": "streamable_http",
@@ -720,21 +776,87 @@ class RuntimeContainer:
 
         return ModelRouterLLMClient(routes=routes, default_tier="reasoning")
 
+    async def _hydrate_control_plane_state(self) -> None:
+        """Restore persisted dynamic policy rules, topic rules, and skill overrides."""
+        try:
+            persisted_policies = await self.control_plane_store.list_namespace("policy_rules")
+            for payload in persisted_policies.values():
+                try:
+                    self.policy_engine.add_rule(PolicyRule.model_validate(payload))
+                except Exception as exc:
+                    logger.warning("Skipping invalid persisted policy rule: %s", exc)
+
+            from pyharness.runtime import TopicAdmissionRule
+
+            persisted_topics = await self.control_plane_store.list_namespace("topic_rules")
+            for payload in persisted_topics.values():
+                try:
+                    rule = TopicAdmissionRule.model_validate(payload)
+                    replaced = False
+                    for idx, existing in enumerate(self.topic_guard.rules):
+                        if existing.rule_id == rule.rule_id:
+                            self.topic_guard.rules[idx] = rule
+                            replaced = True
+                            break
+                    if not replaced:
+                        self.topic_guard.rules.append(rule)
+                except Exception as exc:
+                    logger.warning("Skipping invalid persisted topic rule: %s", exc)
+
+            persisted_skills = await self.control_plane_store.list_namespace("skill_overrides")
+            overrides = {
+                str(v.get("name") or k): str(v.get("status") or "")
+                for k, v in persisted_skills.items()
+                if isinstance(v, dict) and v.get("status")
+            }
+            if overrides:
+                self.skill_router.apply_status_overrides(overrides)
+        except Exception as exc:
+            logger.warning("ControlPlaneStore hydration warning: %s", exc)
+
     async def startup(self) -> None:
         if self._initialized:
             return
-        await self.plugin_context.mount(_SecurityControlPlanePlugin(self))
-        await self.plugin_context.mount(_ContextAndResiliencePlugin(self))
-        await self.plugin_context.mount(_SandboxAndToolsPlugin(self))
-        await self.plugin_context.mount(_SubagentsPlugin(self))
-        self._initialized = True
+        async with self._startup_lock:
+            if self._initialized:
+                return
+            await self._hydrate_control_plane_state()
+
+            # Register core kernel services before mounting plugins so feature plugins
+            # can declare `requires = ("engine", "control_plane_store", ...)` cleanly.
+            self.plugin_context.provide("runtime", self)
+            self.plugin_context.provide("engine", self.engine)
+            self.plugin_context.provide("journal", self.journal)
+            self.plugin_context.provide("coordination", self.coordination)
+            self.plugin_context.provide("control_plane_store", self.control_plane_store)
+
+            plugins: list[HarnessPlugin] = [
+                _SecurityControlPlanePlugin(self),
+                _ContextAndResiliencePlugin(self),
+                _SandboxAndToolsPlugin(self),
+                _SubagentsPlugin(self),
+            ]
+            if self._include_builtin_webhook_plugin:
+                from pyharness.plugins.webhook_notifier import WebhookNotifierPlugin
+
+                plugins.append(WebhookNotifierPlugin())
+            if self._extra_plugins:
+                plugins.extend(self._extra_plugins)
+            if self._discover_plugins or (
+                os.getenv("HARNESS_DISCOVER_PLUGINS", "").strip().lower() in {"true", "1", "yes"}
+            ):
+                plugins.extend(discover_entrypoint_plugins())
+
+            await self.plugin_context.mount_all(plugins)
+            self._initialized = True
 
     async def ashutdown(self) -> None:
         await self.plugin_context.shutdown()
-        for bridge in self._dynamic_mcp_bridges:
+        for bridge in list(self._dynamic_mcp_bridges.values()):
             await bridge.aclose()
         self._dynamic_mcp_bridges.clear()
         await self.scheduler.aclose()
+        await self.control_plane_store.aclose()
         await self.llm.aclose()
         await self.coordination.aclose()
         await self.journal.aclose()
@@ -748,6 +870,7 @@ class RuntimeContainer:
         if getattr(self.scheduler, "_bg_task", None) is not None:
             self.scheduler._bg_task.cancel()  # type: ignore[union-attr]
         self.scheduler.close()
+        self.control_plane_store.close()
         self.journal.close()
         self.sql_sandbox.close()
         self.memory_store.close()

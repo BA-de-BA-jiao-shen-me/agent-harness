@@ -1,35 +1,197 @@
 from __future__ import annotations
 
+import base64
 import json
-import re
 import sqlite3
 import threading
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 from pyharness.runtime.engine import ToolRegistry
 from pyharness.runtime.schemas import RiskLevel, ToolSpec
+from pyharness.sandbox.sql_lexer import analyze_sql, strip_comments_and_literals
 
-_FORBIDDEN_READONLY_PATTERN = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|ATTACH|DETACH|PRAGMA|VACUUM)\b",
-    re.IGNORECASE,
+_FORBIDDEN_READONLY_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "DROP",
+        "ALTER",
+        "CREATE",
+        "REPLACE",
+        "TRUNCATE",
+        "ATTACH",
+        "DETACH",
+        "PRAGMA",
+        "VACUUM",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+        "REINDEX",
+        "ANALYZE",
+    }
+)
+
+_FORBIDDEN_MUTATING_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "ATTACH",
+        "DETACH",
+        "PRAGMA",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "RELEASE",
+        "VACUUM",
+    }
 )
 
 _ALLOWED_AUTHORIZER_ACTIONS = {
     sqlite3.SQLITE_SELECT,
     sqlite3.SQLITE_READ,
-    sqlite3.SQLITE_FUNCTION,
 }
 if hasattr(sqlite3, "SQLITE_RECURSIVE"):
     _ALLOWED_AUTHORIZER_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)
 
+# Strict allowlist of safe read-only SQLite scalar, aggregate, date/time, math,
+# JSON, and window functions. Explicitly excludes memory/DoS/RCE functions such as
+# `zeroblob`, `randomblob`, `printf`, `format`, `load_extension`, `edit`, `fts3_tokenizer`.
+_ALLOWED_READONLY_SQLITE_FUNCTIONS: frozenset[str] = frozenset(
+    {
+        # Aggregates
+        "avg",
+        "count",
+        "group_concat",
+        "max",
+        "min",
+        "string_agg",
+        "sum",
+        "total",
+        # Core / String
+        "abs",
+        "char",
+        "coalesce",
+        "concat",
+        "concat_ws",
+        "glob",
+        "hex",
+        "ifnull",
+        "iif",
+        "instr",
+        "length",
+        "like",
+        "likelihood",
+        "likely",
+        "lower",
+        "ltrim",
+        "nullif",
+        "octet_length",
+        "quote",
+        "replace",
+        "round",
+        "rtrim",
+        "sign",
+        "substr",
+        "substring",
+        "trim",
+        "typeof",
+        "unhex",
+        "unicode",
+        "unlikely",
+        "upper",
+        # Date / Time
+        "date",
+        "datetime",
+        "julianday",
+        "strftime",
+        "time",
+        "timediff",
+        "unixepoch",
+        # Math
+        "acos",
+        "acosh",
+        "asin",
+        "asinh",
+        "atan",
+        "atan2",
+        "atanh",
+        "ceil",
+        "ceiling",
+        "cos",
+        "cosh",
+        "degrees",
+        "exp",
+        "floor",
+        "ln",
+        "log",
+        "log10",
+        "log2",
+        "mod",
+        "pi",
+        "pow",
+        "power",
+        "radians",
+        "sin",
+        "sinh",
+        "sqrt",
+        "tan",
+        "tanh",
+        "trunc",
+        # JSON
+        "json",
+        "json_array",
+        "json_array_length",
+        "json_error_position",
+        "json_extract",
+        "json_group_array",
+        "json_group_object",
+        "json_insert",
+        "json_object",
+        "json_patch",
+        "json_pretty",
+        "json_quote",
+        "json_remove",
+        "json_replace",
+        "json_set",
+        "json_type",
+        "json_valid",
+        "jsonb",
+        "jsonb_array",
+        "jsonb_extract",
+        "jsonb_group_array",
+        "jsonb_group_object",
+        "jsonb_insert",
+        "jsonb_object",
+        "jsonb_patch",
+        "jsonb_remove",
+        "jsonb_replace",
+        "jsonb_set",
+        # Window
+        "cume_dist",
+        "dense_rank",
+        "first_value",
+        "lag",
+        "last_value",
+        "lead",
+        "nth_value",
+        "ntile",
+        "percent_rank",
+        "rank",
+        "row_number",
+    }
+)
+
+_DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024  # 512 KB serialized JSON cap
+
 
 def _strip_sql_literals_and_comments(sql: str) -> str:
-    """Strip single/double quoted string literals and SQL comments before structural checks."""
-    without_block = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
-    without_line = re.sub(r"--[^\r\n]*", " ", without_block)
-    return re.sub(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"", "''", without_line)
+    """Strip SQL comments & literals via the dialect-aware single-pass SQL lexer."""
+    return strip_comments_and_literals(sql, preserve_literals=False)
 
 
 def _readonly_authorizer(
@@ -39,11 +201,26 @@ def _readonly_authorizer(
     _db_name: str | None,
     _trigger_name: str | None,
 ) -> int:
-    if action_code == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() == "load_extension":
-        return sqlite3.SQLITE_DENY
+    if action_code == sqlite3.SQLITE_FUNCTION:
+        func_name = (arg2 or "").strip().lower()
+        return (
+            sqlite3.SQLITE_OK
+            if func_name in _ALLOWED_READONLY_SQLITE_FUNCTIONS
+            else sqlite3.SQLITE_DENY
+        )
     if action_code in _ALLOWED_AUTHORIZER_ACTIONS:
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
+
+
+def _sanitize_sql_value(value: Any) -> Any:
+    """Convert non-JSON-serializable SQLite cell values (bytes/memoryview) safely."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        preview = base64.b64encode(raw[:64]).decode("ascii")
+        suffix = "..." if len(raw) > 64 else ""
+        return f"<blob:{len(raw)}B:b64:{preview}{suffix}>"
+    return value
 
 
 class SQLSafetyError(ValueError):
@@ -53,14 +230,16 @@ class SQLSafetyError(ValueError):
 class SQLSandbox:
     """
     Kernel-Governed SQL Analytics Sandbox supporting:
-    1. Schema introspection (`inspect_sql_schema`) so the LLM never hallucinates column names.
+    1. Schema introspection (`inspect_sql_schema`) with safely double-quoted table names.
     2. Read-only SELECT execution (`query_sql_readonly`) enforced by:
-       - Per-query isolated read-only SQLite URI connection + `PRAGMA query_only = ON`,
-       - C-engine `conn.set_authorizer()` action whitelist (impossible to bypass via CTEs/comments),
+       - Dialect-aware single-pass SQL lexical pre-validation (`sql_lexer.analyze_sql`),
+       - Per-query isolated read-only SQLite URI connection + `PRAGMA query_only = ON` + `busy_timeout`,
+       - C-engine `conn.set_authorizer()` strict action & function allowlist,
        - `conn.set_progress_handler()` VM opcode deadline interrupting infinite recursive CTEs,
-       - `cursor.fetchmany(max_rows + 1)` hard row cap preventing memory exhaustion.
-    3. Mutating SQL execution (`execute_mutating_sql`) serialized under `threading.RLock`
-       and gated at `RiskLevel.HIGH` via `ApprovalBroker`.
+       - `cursor.fetchmany(max_rows + 1)` hard row cap + serialized response byte cap.
+    3. Mutating SQL execution (`execute_mutating_sql`) serialized under `threading.RLock`,
+       protected by `set_progress_handler` timeout + automatic rollback on error + blocklist for
+       `ATTACH`/`PRAGMA`/`BEGIN`, and gated at `RiskLevel.HIGH` via `ApprovalBroker`.
     """
 
     def __init__(
@@ -68,9 +247,12 @@ class SQLSandbox:
         db_path: str | Path = ":memory:",
         max_rows: int = 100,
         query_timeout_seconds: float = 3.0,
+        *,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         self.max_rows = max_rows
         self.query_timeout_seconds = query_timeout_seconds
+        self.max_response_bytes = max(1024, int(max_response_bytes))
         self._write_lock = threading.RLock()
 
         raw_path = str(db_path)
@@ -88,18 +270,26 @@ class SQLSandbox:
             self._anchor_conn = sqlite3.connect(str(resolved), check_same_thread=False)
 
         self._anchor_conn.row_factory = sqlite3.Row
+        busy_ms = max(100, int(self.query_timeout_seconds * 1000))
+        self._anchor_conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
 
     def _open_readonly_connection(self, deadline: float) -> sqlite3.Connection:
         conn = sqlite3.connect(self._ro_uri, uri=True, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
-        conn.set_authorizer(_readonly_authorizer)
+        try:
+            conn.row_factory = sqlite3.Row
+            busy_ms = max(100, int(self.query_timeout_seconds * 1000))
+            conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
+            conn.execute("PRAGMA query_only = ON")
+            conn.set_authorizer(_readonly_authorizer)
 
-        def _progress_guard() -> int:
-            return 1 if time.perf_counter() > deadline else 0
+            def _progress_guard() -> int:
+                return 1 if time.perf_counter() > deadline else 0
 
-        conn.set_progress_handler(_progress_guard, 2000)
-        return conn
+            conn.set_progress_handler(_progress_guard, 2000)
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def seed_demo_enterprise_data(self) -> None:
         """Populate realistic industrial/operations demo tables for testing and benchmarks."""
@@ -145,8 +335,9 @@ class SQLSandbox:
             ).fetchall()
             schema_desc: dict[str, list[dict[str, str | bool]]] = {}
             for row in tables:
-                tname = row["name"]
-                cols = self._anchor_conn.execute(f"PRAGMA table_info({tname})").fetchall()
+                tname = str(row["name"])
+                safe_tname = tname.replace('"', '""')
+                cols = self._anchor_conn.execute(f'PRAGMA table_info("{safe_tname}")').fetchall()
                 schema_desc[tname] = [
                     {"column": c["name"], "type": c["type"], "pk": bool(c["pk"])}
                     for c in cols
@@ -155,18 +346,59 @@ class SQLSandbox:
 
     @staticmethod
     def _validate_readonly_sql(sql: str) -> str:
-        cleaned = sql.strip().rstrip(";").strip()
-        if not cleaned:
+        analysis = analyze_sql(sql)
+        if analysis.statement_count == 0:
             raise SQLSafetyError("SQL query cannot be empty.")
-        skeleton = _strip_sql_literals_and_comments(cleaned).strip().rstrip(";").strip()
-        if ";" in skeleton:
+        if analysis.statement_count != 1:
             raise SQLSafetyError("Multi-statement SQL is blocked for security.")
-        if not re.match(r"^(SELECT|WITH)\b", skeleton, re.IGNORECASE):
+        if analysis.first_keyword not in {"SELECT", "WITH"}:
             raise SQLSafetyError("Only SELECT / WITH read-only queries are permitted here.")
-        match = _FORBIDDEN_READONLY_PATTERN.search(skeleton)
-        if match:
-            raise SQLSafetyError(f"Forbidden SQL keyword in read-only sandbox: {match.group(0)}")
-        return cleaned
+        forbidden = analysis.keywords & _FORBIDDEN_READONLY_KEYWORDS
+        if forbidden:
+            raise SQLSafetyError(
+                f"Forbidden SQL keyword in read-only sandbox: {sorted(forbidden)[0]}"
+            )
+        return sql.strip().rstrip(";").strip()
+
+    def _serialize_bounded_result(
+        self,
+        rows: list[dict[str, Any]],
+        truncated: bool,
+        executed_sql: str,
+    ) -> str:
+        def _dump(cur_rows: list[dict[str, Any]], is_trunc: bool) -> str:
+            return json.dumps(
+                {
+                    "row_count": len(cur_rows),
+                    "truncated": is_trunc,
+                    "rows": cur_rows,
+                    "executed_sql": executed_sql,
+                },
+                ensure_ascii=False,
+            )
+
+        serialized = _dump(rows, truncated)
+        if len(serialized.encode("utf-8")) <= self.max_response_bytes:
+            return serialized
+
+        # Iteratively drop trailing rows until within response byte cap
+        kept = list(rows)
+        while kept:
+            kept.pop()
+            candidate = _dump(kept, True)
+            if len(candidate.encode("utf-8")) <= self.max_response_bytes:
+                return candidate
+
+        return json.dumps(
+            {
+                "row_count": 0,
+                "truncated": True,
+                "rows": [],
+                "executed_sql": executed_sql[:1024],
+                "warning": f"Query result exceeded max response size ({self.max_response_bytes} bytes).",
+            },
+            ensure_ascii=False,
+        )
 
     def query_readonly(self, sql: str) -> str:
         cleaned = self._validate_readonly_sql(sql)
@@ -176,16 +408,11 @@ class SQLSandbox:
             cur = ro_conn.execute(cleaned)
             fetched = cur.fetchmany(self.max_rows + 1)
             truncated = len(fetched) > self.max_rows
-            rows = [dict(r) for r in fetched[: self.max_rows]]
-            return json.dumps(
-                {
-                    "row_count": len(rows),
-                    "truncated": truncated,
-                    "rows": rows,
-                    "executed_sql": cleaned,
-                },
-                ensure_ascii=False,
-            )
+            rows = [
+                {k: _sanitize_sql_value(r[k]) for k in r.keys()}
+                for r in fetched[: self.max_rows]
+            ]
+            return self._serialize_bounded_result(rows, truncated, cleaned)
         except sqlite3.DatabaseError as exc:
             msg = str(exc)
             if "not authorized" in msg.lower() or "attempt to write a readonly database" in msg.lower():
@@ -199,14 +426,47 @@ class SQLSandbox:
             ro_conn.close()
 
     def execute_mutating(self, sql: str) -> str:
-        cleaned = sql.strip().rstrip(";").strip()
-        skeleton = _strip_sql_literals_and_comments(cleaned).strip().rstrip(";").strip()
-        if ";" in skeleton:
+        analysis = analyze_sql(sql)
+        if analysis.statement_count == 0:
+            raise SQLSafetyError("SQL statement cannot be empty.")
+        if analysis.statement_count != 1:
             raise SQLSafetyError("Multi-statement SQL is blocked even for approved mutations.")
+        forbidden = analysis.keywords & _FORBIDDEN_MUTATING_KEYWORDS
+        if forbidden:
+            raise SQLSafetyError(
+                f"Forbidden SQL statement keyword in mutating sandbox: {sorted(forbidden)[0]}"
+            )
+        cleaned = sql.strip().rstrip(";").strip()
+
+        deadline = time.perf_counter() + self.query_timeout_seconds
+
+        def _progress_guard() -> int:
+            return 1 if time.perf_counter() > deadline else 0
+
         with self._write_lock:
-            cur = self._anchor_conn.execute(cleaned)
-            self._anchor_conn.commit()
-            affected = cur.rowcount
+            self._anchor_conn.set_progress_handler(_progress_guard, 2000)
+            try:
+                cur = self._anchor_conn.execute(cleaned)
+                self._anchor_conn.commit()
+                affected = cur.rowcount
+            except sqlite3.DatabaseError as exc:
+                try:
+                    self._anchor_conn.rollback()
+                except Exception:
+                    pass
+                if "interrupted" in str(exc).lower():
+                    raise SQLSafetyError(
+                        f"Mutating SQL exceeded timeout ({self.query_timeout_seconds}s) and was interrupted."
+                    ) from exc
+                raise
+            except Exception:
+                try:
+                    self._anchor_conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                self._anchor_conn.set_progress_handler(None, 0)
         return json.dumps({"affected_rows": affected, "executed_sql": cleaned}, ensure_ascii=False)
 
     def register_tools(self, registry: ToolRegistry) -> None:

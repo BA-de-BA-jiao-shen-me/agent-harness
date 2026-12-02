@@ -505,77 +505,85 @@ class ProjectMemoryStore:
                 (norm_tenant, norm_user, norm_project),
             ).fetchall()
 
-            candidates = [self._row_to_entry(row) for row in rows]
-            if not candidates:
-                return []
-
-            if not cleaned_query:
-                selected = candidates[:limit]
-            else:
-                query_tokens = _tokenize(cleaned_query)
-                query_lower = cleaned_query.lower()
-                now_ms = int(time.time() * 1000)
-
-                scored: list[tuple[float, MemoryEntry]] = []
-                for entry in candidates:
-                    content_tokens = _tokenize(entry.content)
-                    tag_tokens: set[str] = set()
-                    for tag in entry.tags:
-                        tag_tokens.update(_tokenize(tag))
-                        tag_low = tag.strip().lower()
-                        if tag_low:
-                            tag_tokens.add(tag_low)
-
-                    doc_tokens = content_tokens | tag_tokens
-                    total_overlap = query_tokens & doc_tokens
-                    exact_hit = bool(query_lower) and (
-                        query_lower in entry.content.lower()
-                        or any(query_lower in t.lower() for t in entry.tags)
-                    )
-
-                    if not total_overlap and not exact_hit:
-                        continue
-
-                    if query_tokens:
-                        union_size = len(query_tokens | doc_tokens)
-                        jaccard = len(total_overlap) / union_size if union_size else 0.0
-                        coverage = len(total_overlap) / len(query_tokens)
-                        tag_overlap = query_tokens & tag_tokens
-                        tag_bonus = 0.25 * (len(tag_overlap) / len(query_tokens))
-                    else:
-                        jaccard = 0.0
-                        coverage = 0.0
-                        tag_bonus = 0.0
-
-                    exact_bonus = 0.15 if exact_hit else 0.0
-                    age_days = max(0.0, (now_ms - entry.updated_at_ms) / 86_400_000.0)
-                    recency_boost = 0.05 / (1.0 + age_days)
-
-                    score = (0.5 * jaccard) + (0.5 * coverage) + tag_bonus + exact_bonus + recency_boost
-                    if score > 0.0:
-                        scored.append((score, entry))
-
-                scored.sort(key=lambda item: (-item[0], -item[1].updated_at_ms, item[1].memory_id))
-                selected = [entry for _, entry in scored[:limit]]
-
-            if selected:
-                updated_results: list[MemoryEntry] = []
-                for entry in selected:
-                    self._conn.execute(
-                        """
-                        UPDATE harness_memories
-                        SET access_count = access_count + 1
-                        WHERE memory_id = ?
-                        """,
-                        (entry.memory_id,),
-                    )
-                    updated_results.append(
-                        entry.model_copy(update={"access_count": entry.access_count + 1})
-                    )
-                self._conn.commit()
-                return updated_results
-
+        candidates = [self._row_to_entry(row) for row in rows]
+        if not candidates:
             return []
+
+        if not cleaned_query:
+            selected = candidates[:limit]
+        else:
+            query_tokens = _tokenize(cleaned_query)
+            query_lower = cleaned_query.lower()
+            now_ms = int(time.time() * 1000)
+
+            scored: list[tuple[float, MemoryEntry]] = []
+            for entry in candidates:
+                content_tokens = _tokenize(entry.content)
+                tag_tokens: set[str] = set()
+                for tag in entry.tags:
+                    tag_tokens.update(_tokenize(tag))
+                    tag_low = tag.strip().lower()
+                    if tag_low:
+                        tag_tokens.add(tag_low)
+
+                doc_tokens = content_tokens | tag_tokens
+                total_overlap = query_tokens & doc_tokens
+                exact_hit = bool(query_lower) and (
+                    query_lower in entry.content.lower()
+                    or any(query_lower in t.lower() for t in entry.tags)
+                )
+
+                if not total_overlap and not exact_hit:
+                    continue
+
+                if query_tokens:
+                    union_size = len(query_tokens | doc_tokens)
+                    jaccard = len(total_overlap) / union_size if union_size else 0.0
+                    coverage = len(total_overlap) / len(query_tokens)
+                    tag_overlap = query_tokens & tag_tokens
+                    tag_bonus = 0.25 * (len(tag_overlap) / len(query_tokens))
+                else:
+                    jaccard = 0.0
+                    coverage = 0.0
+                    tag_bonus = 0.0
+
+                exact_bonus = 0.15 if exact_hit else 0.0
+                age_days = max(0.0, (now_ms - entry.updated_at_ms) / 86_400_000.0)
+                recency_boost = 0.05 / (1.0 + age_days)
+
+                score = (
+                    (0.5 * jaccard)
+                    + (0.5 * coverage)
+                    + tag_bonus
+                    + exact_bonus
+                    + recency_boost
+                )
+                if score > 0.0:
+                    scored.append((score, entry))
+
+            scored.sort(key=lambda item: (-item[0], -item[1].updated_at_ms, item[1].memory_id))
+            selected = [entry for _, entry in scored[:limit]]
+
+        if selected:
+            selected_ids = [entry.memory_id for entry in selected]
+            placeholders = ", ".join("?" for _ in selected_ids)
+            with self._lock:
+                if not self._closed:
+                    with self._conn:
+                        self._conn.execute(
+                            f"""
+                            UPDATE harness_memories
+                            SET access_count = access_count + 1
+                            WHERE memory_id IN ({placeholders})
+                            """,
+                            selected_ids,
+                        )
+            return [
+                entry.model_copy(update={"access_count": entry.access_count + 1})
+                for entry in selected
+            ]
+
+        return []
 
     async def recall(
         self,

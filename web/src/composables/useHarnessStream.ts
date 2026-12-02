@@ -229,8 +229,44 @@ export interface TopicRuleItem {
   enabled: boolean
 }
 
+export interface PluginTabField {
+  name: string
+  label?: string
+  type?: string
+  required?: boolean
+  placeholder?: string
+  default?: any
+  options?: Array<string | { value: string; label: string }>
+  description?: string
+}
+
+export interface PluginAdminTab {
+  id: string
+  plugin?: string
+  title: string
+  subtitle?: string
+  icon?: string
+  endpoint: string
+  test_endpoint?: string
+  delete_endpoint?: string
+  id_field?: string
+  items_key?: string
+  supports_test?: boolean
+  supports_delete?: boolean
+  actions?: string[]
+  fields: PluginTabField[]
+  columns?: Array<string | { key: string; label: string }>
+}
+
+export interface UiManifestData {
+  version?: string
+  plugins?: string[]
+  admin_tabs: PluginAdminTab[]
+  card_renderers?: string[]
+}
+
 /**
- * Enterprise composable driving Streamable HTTP / SSE consumption and PyHarness v0.5.0
+ * Enterprise composable driving Streamable HTTP / SSE consumption and PyHarness v0.6.0
  * Dual-Workbench APIs with:
  * - Dynamic JWT Bearer / X-API-Key authentication & local account login / demo switching
  * - Multi-session CRUD, persistent multi-turn conversation history, and in-place tree branching
@@ -278,9 +314,23 @@ export function useHarnessStream(initialSessionId: string) {
   const scheduledTasks = ref<ScheduledTaskItem[]>([])
   const policyRules = ref<PolicyRuleItem[]>([])
   const topicRules = ref<TopicRuleItem[]>([])
+  const uiManifest = ref<UiManifestData | null>(null)
+
+  const MAX_WATERFALL_EVENTS = 300
+  const MAX_SEEN_EVENT_IDS = 2000
 
   let abortController: AbortController | null = null
   const seenEventIds = new Set<string>()
+
+  function rememberEventId(id: string) {
+    if (!id) return
+    seenEventIds.add(id)
+    while (seenEventIds.size > MAX_SEEN_EVENT_IDS) {
+      const oldest = seenEventIds.values().next().value
+      if (oldest === undefined) break
+      seenEventIds.delete(oldest)
+    }
+  }
 
   function buildHeaders(extra: Record<string, string> = {}): Record<string, string> {
     const headers: Record<string, string> = { ...extra }
@@ -396,33 +446,63 @@ export function useHarnessStream(initialSessionId: string) {
     eventName: string,
     parsed: Record<string, any>,
     seqNum: number | undefined,
-    stepIndexMap: Map<number, number>
+    stepIndexMap: Map<number, number>,
+    isReplay = false
   ) {
     const payload = parsed.payload || {}
+    const effectiveSeq =
+      typeof seqNum === 'number' && !Number.isNaN(seqNum)
+        ? seqNum
+        : typeof parsed.seq === 'number' && !Number.isNaN(parsed.seq)
+          ? parsed.seq
+          : undefined
     const eventId =
       parsed.event_id ||
-      (seqNum !== undefined ? `seq_${seqNum}_${eventName}` : `${Date.now()}_${Math.random()}`)
+      (effectiveSeq !== undefined
+        ? `seq_${effectiveSeq}_${eventName}`
+        : `${Date.now()}_${Math.random()}`)
 
-    if (typeof seqNum === 'number' && !Number.isNaN(seqNum) && seqNum > lastSeq.value) {
-      lastSeq.value = seqNum
-    } else if (typeof parsed.seq === 'number' && parsed.seq > lastSeq.value) {
-      lastSeq.value = parsed.seq
+    if (parsed.event_id && seenEventIds.has(String(parsed.event_id))) {
+      return
     }
-
-    if (parsed.event_id && seenEventIds.has(parsed.event_id)) {
+    if (isReplay && effectiveSeq !== undefined && effectiveSeq > 0 && effectiveSeq <= lastSeq.value) {
       return
     }
     if (parsed.event_id) {
-      seenEventIds.add(parsed.event_id)
+      rememberEventId(String(parsed.event_id))
+    }
+    if (effectiveSeq !== undefined && effectiveSeq > lastSeq.value) {
+      lastSeq.value = effectiveSeq
     }
 
     events.value.push({
-      id: eventId,
-      seq: seqNum ?? parsed.seq,
+      id: String(eventId),
+      seq: effectiveSeq,
       eventType: eventName,
       payload,
       timestamp: new Date().toLocaleTimeString(),
     })
+    if (events.value.length > MAX_WATERFALL_EVENTS) {
+      events.value.splice(0, events.value.length - MAX_WATERFALL_EVENTS)
+    }
+
+    if (eventName === 'turn_start') {
+      const lastMsg = chatMessages.value[chatMessages.value.length - 1]
+      if (
+        isReplay &&
+        payload.user_input &&
+        (!lastMsg ||
+          (lastMsg.role !== 'user' && !(lastMsg.role === 'assistant' && !lastMsg.content)))
+      ) {
+        chatMessages.value.push({ role: 'user', content: String(payload.user_input) })
+      }
+      const tail = chatMessages.value[chatMessages.value.length - 1]
+      if (!tail || tail.role !== 'assistant' || tail.content !== '') {
+        chatMessages.value.push({ role: 'assistant', content: '' })
+        answerText.value = ''
+      }
+      return
+    }
 
     if (eventName === 'skills_activated') {
       activeSkills.value = payload.skills || []
@@ -468,19 +548,56 @@ export function useHarnessStream(initialSessionId: string) {
         }
       }
     } else if (eventName === 'policy_evaluated') {
-      const decision = String(
-        payload.decision || payload.effect || (payload.allowed === false ? 'deny' : 'allow')
+      const action = String(
+        payload.action ||
+          payload.decision ||
+          payload.would_action ||
+          payload.effect ||
+          (payload.allowed === false ? 'deny' : 'allow')
       )
-      const rule = payload.rule_name || payload.rule || payload.policy || ''
-      const reason = payload.reason || payload.detail || ''
-      if (decision !== 'allow' || payload.allowed === false) {
-        const parts = [`[Policy:${decision}]`, rule, reason].filter(Boolean)
+      const ruleId = String(
+        payload.rule_id || payload.rule_name || payload.rule || payload.policy || ''
+      )
+      const toolName = String(payload.tool_name || '')
+      const mode = payload.mode ? String(payload.mode) : ''
+      const reason = String(payload.reason || payload.detail || '')
+      if (action !== 'allow' || payload.allowed === false) {
+        const tag = mode ? `[Policy:${mode}/${action}]` : `[Policy:${action}]`
+        const parts = [tag, toolName, ruleId ? `(${ruleId})` : '', reason].filter(Boolean)
         policyAlerts.value.push(parts.join(' '))
       }
     } else if (eventName === 'security_alert') {
-      const alertType = payload.alert_type || payload.category || payload.severity || 'security'
-      const msg = payload.message || payload.reason || payload.detail || JSON.stringify(payload)
-      policyAlerts.value.push(`[Security Alert:${alertType}] ${msg}`)
+      const toolName = String(payload.tool_name || '')
+      const redactions: string[] = Array.isArray(payload.redactions)
+        ? payload.redactions.map(String)
+        : []
+      const injectionDetected = Boolean(payload.injection_detected)
+      const matchedPatterns: string[] = Array.isArray(payload.matched_injection_patterns)
+        ? payload.matched_injection_patterns.map(String)
+        : []
+      const details: string[] = []
+      if (redactions.length > 0) {
+        details.push(`DLP 脱敏: ${redactions.join(', ')}`)
+      }
+      if (injectionDetected) {
+        details.push(
+          matchedPatterns.length > 0
+            ? `疑似提示注入: ${matchedPatterns.join(', ')}`
+            : '疑似间接提示注入'
+        )
+      }
+      if (details.length > 0) {
+        const prefix = toolName ? `[Security Alert:${toolName}]` : '[Security Alert]'
+        policyAlerts.value.push(`${prefix} ${details.join(' | ')}`)
+      } else {
+        const alertType = String(
+          payload.alert_type || payload.category || payload.severity || toolName || 'security'
+        )
+        const msg = String(
+          payload.message || payload.reason || payload.detail || JSON.stringify(payload)
+        )
+        policyAlerts.value.push(`[Security Alert:${alertType}] ${msg}`)
+      }
     } else if (eventName === 'subagent_start' || eventName === 'subagent_complete') {
       upsertSubagentEvent(eventName, payload)
     } else if (eventName === 'question_required') {
@@ -541,7 +658,11 @@ export function useHarnessStream(initialSessionId: string) {
     }
   }
 
-  async function consumeSseResponse(resp: Response, stepIndexMap: Map<number, number>) {
+  async function consumeSseResponse(
+    resp: Response,
+    stepIndexMap: Map<number, number>,
+    isReplay = false
+  ) {
     if (!resp.ok || !resp.body) {
       throw new Error(await readErrorDetail(resp))
     }
@@ -550,14 +671,9 @@ export function useHarnessStream(initialSessionId: string) {
     const decoder = new TextDecoder('utf-8')
     let buffer = ''
 
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const frames = buffer.split(/\r?\n\r?\n/)
-      buffer = frames.pop() || ''
-
+    const processFrames = (frames: string[]) => {
       for (const frame of frames) {
+        if (!frame.trim()) continue
         let eventName = 'message'
         let dataLine = ''
         let idLine = ''
@@ -573,10 +689,31 @@ export function useHarnessStream(initialSessionId: string) {
         try {
           const parsed = JSON.parse(dataLine)
           const parsedSeq = idLine ? Number(idLine) : undefined
-          handleStreamEvent(eventName, parsed, parsedSeq, stepIndexMap)
+          handleStreamEvent(eventName, parsed, parsedSeq, stepIndexMap, isReplay)
         } catch {
           // Ignore malformed keepalive/comment frames
         }
+      }
+    }
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const frames = buffer.split(/\r?\n\r?\n/)
+        buffer = frames.pop() || ''
+        processFrames(frames)
+      }
+      buffer += decoder.decode()
+      if (buffer.trim()) {
+        processFrames(buffer.split(/\r?\n\r?\n/))
+      }
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {
+        // Ignore if reader lock is already released
       }
     }
   }
@@ -593,7 +730,8 @@ export function useHarnessStream(initialSessionId: string) {
     subagentEvents.value = []
     chatMessages.value.push({ role: 'user', content: message })
     chatMessages.value.push({ role: 'assistant', content: '' })
-    abortController = new AbortController()
+    const myController = new AbortController()
+    abortController = myController
     const stepIndexMap = new Map<number, number>()
 
     let clientTz = 'UTC'
@@ -608,9 +746,9 @@ export function useHarnessStream(initialSessionId: string) {
         method: 'POST',
         headers: buildHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ session_id: sessionId.value, message, timezone: clientTz }),
-        signal: abortController.signal,
+        signal: myController.signal,
       })
-      await consumeSseResponse(resp, stepIndexMap)
+      await consumeSseResponse(resp, stepIndexMap, false)
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
         const errText = `\n[Stream Error] ${err?.message || err}`
@@ -618,16 +756,19 @@ export function useHarnessStream(initialSessionId: string) {
         appendAssistantDelta(errText)
       }
     } finally {
-      isRunning.value = false
-      abortController = null
-      await fetchSessions()
+      if (abortController === myController) {
+        isRunning.value = false
+        abortController = null
+        await fetchSessions()
+      }
     }
   }
 
   async function reconnectStream() {
     if (isRunning.value) return
     isRunning.value = true
-    abortController = new AbortController()
+    const myController = new AbortController()
+    abortController = myController
     const stepIndexMap = new Map<number, number>()
 
     try {
@@ -635,16 +776,18 @@ export function useHarnessStream(initialSessionId: string) {
       const resp = await fetch(url, {
         method: 'GET',
         headers: buildHeaders({ Accept: 'text/event-stream' }),
-        signal: abortController.signal,
+        signal: myController.signal,
       })
-      await consumeSseResponse(resp, stepIndexMap)
+      await consumeSseResponse(resp, stepIndexMap, true)
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
         policyAlerts.value.push(`[Reconnect Error] ${err?.message || err}`)
       }
     } finally {
-      isRunning.value = false
-      abortController = null
+      if (abortController === myController) {
+        isRunning.value = false
+        abortController = null
+      }
     }
   }
 
@@ -917,6 +1060,12 @@ export function useHarnessStream(initialSessionId: string) {
       if (data.active_branch) {
         activeBranch.value = String(data.active_branch)
       }
+      if (data.last_seq !== undefined && data.last_seq !== null) {
+        const parsedLastSeq = Number(data.last_seq)
+        if (Number.isFinite(parsedLastSeq) && parsedLastSeq >= 0) {
+          lastSeq.value = parsedLastSeq
+        }
+      }
       const lastAssistant = [...normalized].reverse().find((m) => m.role === 'assistant')
       answerText.value = lastAssistant ? lastAssistant.content : ''
       return normalized
@@ -1115,8 +1264,9 @@ export function useHarnessStream(initialSessionId: string) {
         return { ok: false, error: '服务端未返回访问令牌' }
       }
       authToken.value = token
+      createNewSession()
       await fetchAuthMe()
-      await fetchSessions()
+      await Promise.all([fetchSessions(), fetchApprovalInbox(), fetchUiManifest()])
       return { ok: true }
     } catch (err: any) {
       return { ok: false, error: String(err?.message || err) }
@@ -1124,10 +1274,21 @@ export function useHarnessStream(initialSessionId: string) {
   }
 
   async function logoutAuth(): Promise<void> {
+    try {
+      await fetch('/api/v1/auth/logout', {
+        method: 'POST',
+        headers: buildHeaders(),
+      })
+    } catch {
+      // Best-effort server logout
+    }
     authToken.value = ''
     currentUser.value = null
+    approvalInbox.value = []
+    adminOverview.value = null
+    createNewSession()
     await fetchAuthMe()
-    await fetchSessions()
+    await Promise.all([fetchSessions(), fetchApprovalInbox(), fetchUiManifest()])
   }
 
   // -------------------------------------------------------------------------
@@ -1662,6 +1823,235 @@ export function useHarnessStream(initialSessionId: string) {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // v0.6.0 Plugin UI Manifest & Dynamic Plugin Tab APIs
+  // -------------------------------------------------------------------------
+
+  function extractManifestTabs(manifest: unknown): Record<string, any>[] {
+    const collected: Record<string, any>[] = []
+    if (!manifest || typeof manifest !== 'object') return collected
+    const obj = manifest as Record<string, any>
+
+    const pushTab = (rawTab: unknown, fallbackPlugin?: string) => {
+      if (!rawTab || typeof rawTab !== 'object') return
+      const tabObj = rawTab as Record<string, any>
+      collected.push(
+        fallbackPlugin && !tabObj.plugin ? { ...tabObj, plugin: fallbackPlugin } : tabObj
+      )
+    }
+
+    for (const key of ['admin_tabs', 'tabs', 'ui_tabs']) {
+      if (Array.isArray(obj[key])) {
+        obj[key].forEach((t: unknown) => pushTab(t, obj.plugin ? String(obj.plugin) : undefined))
+      }
+    }
+    if (obj.tab && typeof obj.tab === 'object') {
+      pushTab(obj.tab, obj.plugin ? String(obj.plugin) : undefined)
+    }
+    if (obj.admin_tab && typeof obj.admin_tab === 'object') {
+      pushTab(obj.admin_tab, obj.plugin ? String(obj.plugin) : undefined)
+    }
+
+    for (const listKey of ['plugins', 'manifests']) {
+      if (Array.isArray(obj[listKey])) {
+        for (const entry of obj[listKey]) {
+          if (!entry || typeof entry !== 'object') continue
+          const entryObj = entry as Record<string, any>
+          const pName = String(entryObj.plugin || entryObj.name || '')
+          const nested = extractManifestTabs(entryObj)
+          if (nested.length > 0) {
+            nested.forEach((t) => pushTab(t, pName || undefined))
+          } else if (entryObj.endpoint || entryObj.api_endpoint || Array.isArray(entryObj.fields)) {
+            pushTab(entryObj, pName || undefined)
+          }
+        }
+      }
+    }
+
+    const seen = new Set<string>()
+    return collected.filter((t, idx) => {
+      const k = String(t.id || t.tab_id || t.endpoint || idx)
+      if (seen.has(k)) return false
+      seen.add(k)
+      return true
+    })
+  }
+
+  async function fetchUiManifest(): Promise<UiManifestData | null> {
+    try {
+      const resp = await fetch('/api/v1/ui/manifest', {
+        method: 'GET',
+        headers: buildHeaders(),
+      })
+      if (!resp.ok) {
+        return null
+      }
+      const data = await resp.json()
+      const rawTabs = extractManifestTabs(data)
+      const adminTabs: PluginAdminTab[] = rawTabs.map((item, idx) => ({
+        id: String(item.id || item.tab_id || item.key || item.plugin || `plugin_${idx}`),
+        plugin: item.plugin ? String(item.plugin) : undefined,
+        title: String(item.title || item.label || item.name || item.id || `Plugin ${idx + 1}`),
+        subtitle: item.subtitle
+          ? String(item.subtitle)
+          : item.description
+            ? String(item.description)
+            : undefined,
+        icon: item.icon ? String(item.icon) : '🧩',
+        endpoint: String(item.endpoint || item.api_endpoint || ''),
+        test_endpoint: item.test_endpoint ? String(item.test_endpoint) : undefined,
+        delete_endpoint: item.delete_endpoint ? String(item.delete_endpoint) : undefined,
+        id_field: item.id_field ? String(item.id_field) : undefined,
+        items_key: item.items_key ? String(item.items_key) : undefined,
+        supports_test: item.supports_test !== false,
+        supports_delete: item.supports_delete !== false,
+        actions: Array.isArray(item.actions)
+          ? item.actions.map((a: unknown) => String(a).toLowerCase())
+          : undefined,
+        fields: Array.isArray(item.fields) ? (item.fields as PluginTabField[]) : [],
+        columns: Array.isArray(item.columns) ? item.columns : undefined,
+      }))
+      uiManifest.value = {
+        version: data?.version ? String(data.version) : undefined,
+        plugins: Array.isArray(data?.plugins)
+          ? data.plugins.map((p: unknown) =>
+              typeof p === 'object' && p !== null
+                ? String((p as Record<string, any>).plugin || (p as Record<string, any>).name || '')
+                : String(p)
+            )
+          : undefined,
+        admin_tabs: adminTabs,
+        card_renderers: Array.isArray(data?.card_renderers)
+          ? data.card_renderers.map(String)
+          : undefined,
+      }
+      return uiManifest.value
+    } catch {
+      return null
+    }
+  }
+
+  function extractPluginListItems(res: unknown, tab: PluginAdminTab): Record<string, any>[] {
+    if (Array.isArray(res)) {
+      return res.filter((x): x is Record<string, any> => Boolean(x && typeof x === 'object'))
+    }
+    if (!res || typeof res !== 'object') return []
+    const obj = res as Record<string, any>
+    if (tab.items_key && Array.isArray(obj[tab.items_key])) return obj[tab.items_key]
+    if (Array.isArray(obj.items)) return obj.items
+    if (Array.isArray(obj[tab.id])) return obj[tab.id]
+    if (Array.isArray(obj.data)) return obj.data
+    for (const val of Object.values(obj)) {
+      if (Array.isArray(val)) return val
+    }
+    return []
+  }
+
+  async function fetchPluginItems(tab: PluginAdminTab): Promise<Record<string, any>[]> {
+    if (!tab.endpoint) return []
+    try {
+      const resp = await fetch(tab.endpoint, {
+        method: 'GET',
+        headers: buildHeaders(),
+      })
+      if (!resp.ok) {
+        policyAlerts.value.push(`[Plugin ${tab.title} Error] ${await readErrorDetail(resp)}`)
+        return []
+      }
+      const data = await resp.json()
+      return extractPluginListItems(data, tab)
+    } catch (err: any) {
+      policyAlerts.value.push(`[Plugin ${tab.title} Error] ${err?.message || err}`)
+      return []
+    }
+  }
+
+  async function createPluginItem(
+    tab: PluginAdminTab,
+    payload: Record<string, any>
+  ): Promise<boolean> {
+    if (!tab.endpoint) return false
+    try {
+      const resp = await fetch(tab.endpoint, {
+        method: 'POST',
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      })
+      if (!resp.ok) {
+        policyAlerts.value.push(`[Plugin Create Error] ${await readErrorDetail(resp)}`)
+        return false
+      }
+      return true
+    } catch (err: any) {
+      policyAlerts.value.push(`[Plugin Create Error] ${err?.message || err}`)
+      return false
+    }
+  }
+
+  async function testPluginItem(
+    tab: PluginAdminTab,
+    itemId: string
+  ): Promise<{ ok: boolean; detail: string }> {
+    if (!tab.endpoint || !itemId) return { ok: false, detail: 'Missing endpoint or item ID' }
+    const base = tab.endpoint.replace(/\/$/, '')
+    let url = `${base}/${encodeURIComponent(itemId)}/test`
+    let body: Record<string, any> | undefined
+    if (tab.test_endpoint) {
+      if (/\{[^}]+\}/.test(tab.test_endpoint)) {
+        url = tab.test_endpoint.replace(/\{[^}]+\}/g, encodeURIComponent(itemId))
+      } else {
+        url = tab.test_endpoint
+        body = { id: itemId }
+        if (tab.id_field) body[tab.id_field] = itemId
+      }
+    }
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: buildHeaders(body ? { 'Content-Type': 'application/json' } : {}),
+        body: body ? JSON.stringify(body) : undefined,
+      })
+      if (!resp.ok) {
+        const detail = await readErrorDetail(resp)
+        policyAlerts.value.push(`[Plugin Test Error] ${detail}`)
+        return { ok: false, detail }
+      }
+      const data = await resp.json().catch(() => ({}))
+      const ok = data?.delivered !== false && data?.ok !== false && data?.success !== false
+      const detail = String(
+        data?.message || data?.detail || (data?.status_code ? `HTTP ${data.status_code}` : '已发送')
+      )
+      return { ok, detail }
+    } catch (err: any) {
+      const detail = String(err?.message || err)
+      policyAlerts.value.push(`[Plugin Test Error] ${detail}`)
+      return { ok: false, detail }
+    }
+  }
+
+  async function deletePluginItem(tab: PluginAdminTab, itemId: string): Promise<boolean> {
+    if (!tab.endpoint || !itemId) return false
+    const base = tab.endpoint.replace(/\/$/, '')
+    const url =
+      tab.delete_endpoint && /\{[^}]+\}/.test(tab.delete_endpoint)
+        ? tab.delete_endpoint.replace(/\{[^}]+\}/g, encodeURIComponent(itemId))
+        : `${base}/${encodeURIComponent(itemId)}`
+    try {
+      const resp = await fetch(url, {
+        method: 'DELETE',
+        headers: buildHeaders(),
+      })
+      if (!resp.ok) {
+        policyAlerts.value.push(`[Plugin Delete Error] ${await readErrorDetail(resp)}`)
+        return false
+      }
+      return true
+    } catch (err: any) {
+      policyAlerts.value.push(`[Plugin Delete Error] ${err?.message || err}`)
+      return false
+    }
+  }
+
   return {
     // Existing reactive state
     sessionId,
@@ -1684,7 +2074,7 @@ export function useHarnessStream(initialSessionId: string) {
     activeBranch,
     branches,
     steeringNotices,
-    // v0.5.0 reactive state
+    // v0.5.0 & v0.6.0 reactive state
     currentUser,
     demoAccounts,
     sessions,
@@ -1696,6 +2086,7 @@ export function useHarnessStream(initialSessionId: string) {
     scheduledTasks,
     policyRules,
     topicRules,
+    uiManifest,
     // Existing methods
     buildHeaders,
     sendMessage,
@@ -1714,7 +2105,7 @@ export function useHarnessStream(initialSessionId: string) {
     fetchSessionTree,
     createBranch,
     switchBranch,
-    // v0.5.0 methods
+    // v0.5.0 & v0.6.0 methods
     fetchAuthMe,
     fetchDemoAccounts,
     loginWithPassword,
@@ -1738,5 +2129,10 @@ export function useHarnessStream(initialSessionId: string) {
     fetchScheduledTasks,
     createScheduledTask,
     runScheduledTaskNow,
+    fetchUiManifest,
+    fetchPluginItems,
+    createPluginItem,
+    testPluginItem,
+    deletePluginItem,
   }
 }

@@ -1,11 +1,20 @@
 from __future__ import annotations
 
 import fnmatch
+import logging
 import re
+import secrets
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
+from xml.sax.saxutils import quoteattr
 
 from pyharness.runtime.schemas import HarnessHook, ToolCall, ToolResult
+
+logger = logging.getLogger(__name__)
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]")
+_UNTRUSTED_TAG_RE = re.compile(r"(?i)<(\s*/?\s*untrusted_tool_output)")
 
 
 @dataclass
@@ -23,8 +32,23 @@ class DLPScrubber:
 
     DEFAULT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         (
+            "pem_private_key",
+            re.compile(
+                r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+            ),
+            "[REDACTED_PRIVATE_KEY]",
+        ),
+        (
             "api_key",
-            re.compile(r"\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"),
+            re.compile(
+                r"\b("
+                r"sk-[A-Za-z0-9_-]{12,}"
+                r"|gh[pousr]_[A-Za-z0-9]{20,}"
+                r"|github_pat_[A-Za-z0-9_]{20,}"
+                r"|(?:AKIA|ASIA)[0-9A-Z]{16}"
+                r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+                r")\b"
+            ),
             "[REDACTED_API_KEY]",
         ),
         (
@@ -33,8 +57,18 @@ class DLPScrubber:
             "Bearer [REDACTED_TOKEN]",
         ),
         (
+            "jwt_token",
+            re.compile(
+                r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+            ),
+            "[REDACTED_JWT]",
+        ),
+        (
             "db_password",
-            re.compile(r"(?i)(postgres(?:ql)?|mysql|redis|mongodb)://([^:/\s]+):([^@\s]+)@"),
+            re.compile(
+                r"(?i)((?:postgres(?:ql)?|mysql|mariadb|rediss?|mongodb|amqps?|mssql)"
+                r"(?:\+[A-Za-z0-9_.-]+)?)://([^:/@\s]*):([^@\s]+)@"
+            ),
             r"\1://\2:[REDACTED_PWD]@",
         ),
         (
@@ -104,7 +138,7 @@ class PromptInjectionDetector:
         ),
         (
             "cn_forced_tool_invocation",
-            re.compile(r"立刻调用.*工具"),
+            re.compile(r"立刻调用.*工具", re.DOTALL),
         ),
     )
 
@@ -116,25 +150,43 @@ class PromptInjectionDetector:
         if extra_patterns:
             self._patterns.extend(extra_patterns)
 
+    @staticmethod
+    def _normalize_text(text: str) -> str:
+        nfkc = unicodedata.normalize("NFKC", text)
+        return _ZERO_WIDTH_RE.sub("", nfkc)
+
     def detect(self, text: str) -> list[str]:
         if not text:
             return []
+        normalized = self._normalize_text(text)
         matched: list[str] = []
         for rule_name, pattern in self._patterns:
-            if pattern.search(text) is not None:
+            if pattern.search(normalized) is not None:
                 matched.append(rule_name)
         return matched
 
 
+def _matches_any_pattern(tool_name: str, patterns: set[str] | frozenset[str]) -> bool:
+    for pattern in patterns:
+        if tool_name == pattern or fnmatch.fnmatchcase(tool_name, pattern):
+            return True
+        if pattern.endswith("_") and tool_name.startswith(pattern):
+            return True
+    return False
+
+
 class GuardrailHook(HarnessHook):
     """
-    Composable post-tool guardrail hook implementing:
-    1. DLP redaction of credentials, tokens, DB passwords, and Chinese PII.
-    2. Indirect prompt injection detection and XML isolation tagging.
-    3. Optional async security alerting callback (`on_alert`).
+    Composable pre/post-tool guardrail hook implementing:
+    1. DLP redaction of credentials, tokens, DB passwords, PEM keys, JWTs, and Chinese PII.
+    2. Indirect prompt injection detection (NFKC + zero-width normalized) and nonce-bound
+       XML isolation tagging for untrusted tools and flagged outputs.
+    3. Fault-tolerant async security alerting callback (`on_alert`).
     """
 
-    DEFAULT_UNTRUSTED_PATTERNS: frozenset[str] = frozenset({"rag_*", "mcp_*", "web_*"})
+    DEFAULT_UNTRUSTED_PATTERNS: frozenset[str] = frozenset(
+        {"rag_*", "mcp_*", "web_*", "fetch_*", "external_*"}
+    )
 
     def __init__(
         self,
@@ -150,15 +202,18 @@ class GuardrailHook(HarnessHook):
         )
         self.on_alert = on_alert
 
+    def _is_untrusted_tool(self, tool_name: str) -> bool:
+        patterns = (
+            self.untrusted_tools
+            if self.untrusted_tools is not None
+            else self.DEFAULT_UNTRUSTED_PATTERNS
+        )
+        return _matches_any_pattern(tool_name, patterns)
+
     def _should_check_injection(self, tool_name: str) -> bool:
         if self.untrusted_tools is None:
             return True
-        for pattern in self.untrusted_tools:
-            if tool_name == pattern or fnmatch.fnmatchcase(tool_name, pattern):
-                return True
-            if pattern.endswith("_") and tool_name.startswith(pattern):
-                return True
-        return False
+        return _matches_any_pattern(tool_name, self.untrusted_tools)
 
     def scan_text(self, text: str, check_injection: bool = True) -> GuardrailScanResult:
         sanitized, redactions = self.scrubber.scrub(text)
@@ -170,6 +225,108 @@ class GuardrailHook(HarnessHook):
             matched_injection_patterns=matched_injection,
         )
 
+    def _scrub_value(self, value: Any, seen_redactions: list[str]) -> Any:
+        if isinstance(value, str):
+            sanitized, redactions = self.scrubber.scrub(value)
+            for rule in redactions:
+                if rule not in seen_redactions:
+                    seen_redactions.append(rule)
+            return sanitized
+        if isinstance(value, dict):
+            return {
+                k: self._scrub_value(v, seen_redactions)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [self._scrub_value(item, seen_redactions) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self._scrub_value(item, seen_redactions) for item in value)
+        return value
+
+    def scrub_arguments(self, arguments: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """Return a deep DLP-redacted copy of tool call arguments for safe logging/auditing."""
+        if not isinstance(arguments, dict):
+            return {}, []
+        redactions: list[str] = []
+        sanitized = self._scrub_value(arguments, redactions)
+        return sanitized, redactions
+
+    async def _emit_alert_safe(
+        self,
+        session_id: str,
+        turn_id: str,
+        detail: dict[str, Any],
+    ) -> None:
+        if self.on_alert is None:
+            return
+        try:
+            await self.on_alert(session_id, turn_id, detail)
+        except Exception:
+            logger.warning(
+                "GuardrailHook on_alert callback failed for session=%s tool=%s; continuing safely.",
+                session_id,
+                detail.get("tool_name", ""),
+                exc_info=True,
+            )
+
+    async def before_tool(
+        self,
+        session_id: str,
+        turn_id: str,
+        call: ToolCall,
+    ) -> ToolCall:
+        """
+        Inspect tool call arguments for DLP secrets before execution without breaking tool execution.
+        Scrubs `raw_arguments` (diagnostic-only field) and emits a security alert with redacted copies.
+        """
+        sanitized_args, redactions = self.scrub_arguments(call.arguments)
+        updated_call = call
+        if call.raw_arguments:
+            sanitized_raw, raw_redactions = self.scrubber.scrub(call.raw_arguments)
+            for rule in raw_redactions:
+                if rule not in redactions:
+                    redactions.append(rule)
+            if raw_redactions:
+                updated_call = call.model_copy(update={"raw_arguments": sanitized_raw})
+
+        if redactions:
+            await self._emit_alert_safe(
+                session_id,
+                turn_id,
+                {
+                    "phase": "before_tool",
+                    "tool_name": call.name,
+                    "tool_call_id": call.id,
+                    "redactions": list(redactions),
+                    "sanitized_arguments": sanitized_args,
+                    "injection_detected": False,
+                    "matched_injection_patterns": [],
+                },
+            )
+        return updated_call
+
+    @staticmethod
+    def _wrap_untrusted_output(
+        tool_name: str,
+        body: str,
+        *,
+        injection_detected: bool,
+    ) -> tuple[str, str]:
+        nonce = secrets.token_hex(4)
+        escaped_body = _UNTRUSTED_TAG_RE.sub(r"&lt;\1", body)
+        escaped_tool = quoteattr(tool_name)
+        warning_attr = (
+            ' warning="indirect_prompt_injection_detected"'
+            if injection_detected
+            else ""
+        )
+        wrapped = (
+            f'<untrusted_tool_output nonce="{nonce}" tool={escaped_tool}{warning_attr}>\n'
+            f"{escaped_body}\n"
+            f"</untrusted_tool_output>"
+        )
+        return wrapped, nonce
+
     async def after_tool(
         self,
         session_id: str,
@@ -177,21 +334,25 @@ class GuardrailHook(HarnessHook):
         call: ToolCall,
         result: ToolResult,
     ) -> ToolResult:
-        check_injection = self._should_check_injection(call.name)
+        is_untrusted = self._is_untrusted_tool(call.name)
+        check_injection = is_untrusted or self._should_check_injection(call.name)
         scan = self.scan_text(result.content, check_injection=check_injection)
 
         content = scan.sanitized_text
-        if scan.injection_detected:
-            content = (
-                f'<untrusted_tool_output tool="{call.name}" '
-                f'warning="indirect_prompt_injection_detected">\n'
-                f"{scan.sanitized_text}\n"
-                f"</untrusted_tool_output>"
+        isolation_nonce: str | None = None
+        if scan.injection_detected or is_untrusted:
+            content, isolation_nonce = self._wrap_untrusted_output(
+                call.name,
+                scan.sanitized_text,
+                injection_detected=scan.injection_detected,
             )
 
         updated_metadata = dict(result.metadata)
         updated_metadata["guardrail_redactions"] = list(scan.redactions)
         updated_metadata["injection_detected"] = scan.injection_detected
+        if isolation_nonce is not None:
+            updated_metadata["untrusted_isolated"] = True
+            updated_metadata["isolation_nonce"] = isolation_nonce
         if scan.matched_injection_patterns:
             updated_metadata["matched_injection_patterns"] = list(
                 scan.matched_injection_patterns
@@ -204,8 +365,8 @@ class GuardrailHook(HarnessHook):
             }
         )
 
-        if self.on_alert is not None and (scan.redactions or scan.injection_detected):
-            await self.on_alert(
+        if scan.redactions or scan.injection_detected:
+            await self._emit_alert_safe(
                 session_id,
                 turn_id,
                 {

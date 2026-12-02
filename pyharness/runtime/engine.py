@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
+import logging
 import time
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+logger = logging.getLogger(__name__)
 
 from pyharness.runtime.event_journal import EventJournal
 from pyharness.runtime.governance import (
@@ -201,7 +205,11 @@ class AgentHarnessEngine:
         timeout: float | None = None,
     ) -> Any:
         """Race any awaitable against CancellationToken and an optional timeout."""
-        cancellation.raise_if_cancelled()
+        if cancellation.is_cancelled:
+            if inspect.iscoroutine(coro):
+                coro.close()
+            cancellation.raise_if_cancelled()
+
         work_task = asyncio.create_task(coro)
         cancel_task = asyncio.create_task(cancellation.wait())
         try:
@@ -212,13 +220,98 @@ class AgentHarnessEngine:
             )
             if cancel_task in done or cancellation.is_cancelled:
                 work_task.cancel()
+                cancel_task.cancel()
+                await asyncio.gather(work_task, cancel_task, return_exceptions=True)
                 raise TurnCancelledError(cancellation.reason or "cancelled")
             if work_task in done:
+                cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
                 return work_task.result()
             work_task.cancel()
-            raise asyncio.TimeoutError(f"Operation timed out after {timeout}s")
-        finally:
             cancel_task.cancel()
+            await asyncio.gather(work_task, cancel_task, return_exceptions=True)
+            raise asyncio.TimeoutError(f"Operation timed out after {timeout}s")
+        except BaseException:
+            if not work_task.done():
+                work_task.cancel()
+            if not cancel_task.done():
+                cancel_task.cancel()
+            await asyncio.gather(work_task, cancel_task, return_exceptions=True)
+            raise
+
+    async def _acquire_semaphore_with_cancellation(
+        self,
+        semaphore: asyncio.Semaphore,
+        cancellation: CancellationToken,
+    ) -> None:
+        """Acquire a semaphore permit while racing against CancellationToken without permit leaks."""
+        cancellation.raise_if_cancelled()
+        acq_task = asyncio.create_task(semaphore.acquire())
+        cancel_task = asyncio.create_task(cancellation.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {acq_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task in done or cancellation.is_cancelled:
+                raise TurnCancelledError(cancellation.reason or "cancelled")
+            cancel_task.cancel()
+            await asyncio.gather(cancel_task, return_exceptions=True)
+            acq_task.result()
+        except BaseException:
+            if not acq_task.done():
+                acq_task.cancel()
+            if not cancel_task.done():
+                cancel_task.cancel()
+            results = await asyncio.gather(acq_task, cancel_task, return_exceptions=True)
+            if not isinstance(results[0], BaseException) and results[0] is True:
+                semaphore.release()
+            raise
+
+    async def _scrub_arguments_for_audit(
+        self,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Run optional `hook.scrub_arguments(args)` on a copy so plaintext secrets never hit logs."""
+        scrubbed: dict[str, Any] = copy.deepcopy(arguments)
+        for hook in list(self._hooks):
+            scrub_fn = getattr(hook, "scrub_arguments", None)
+            if not callable(scrub_fn):
+                continue
+            res = scrub_fn(scrubbed)
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, tuple) and res and isinstance(res[0], dict):
+                scrubbed = res[0]
+            elif isinstance(res, dict):
+                scrubbed = res
+        return scrubbed
+
+    async def _has_pending_steer(self, session_id: str) -> bool:
+        if self.steering_queue is None:
+            return False
+        async_fn = getattr(self.steering_queue, "ahas_steer", None)
+        if callable(async_fn):
+            return bool(await async_fn(session_id))
+        return bool(self.steering_queue.has_steer(session_id))
+
+    async def _drain_steers(self, session_id: str) -> list[Any]:
+        if self.steering_queue is None:
+            return []
+        async_fn = getattr(self.steering_queue, "adrain_steers", None)
+        if callable(async_fn):
+            return list(await async_fn(session_id))
+        return list(self.steering_queue.pop_all_steers(session_id))
+
+    async def _pop_followup(self, session_id: str) -> Any | None:
+        if self.steering_queue is None:
+            return None
+        async_pop = getattr(self.steering_queue, "apop_followup", None)
+        if callable(async_pop):
+            return await async_pop(session_id)
+        if self.steering_queue.has_followup(session_id):
+            return self.steering_queue.pop_followup(session_id)
+        return None
 
     async def _execute_single_tool(
         self,
@@ -374,6 +467,8 @@ class AgentHarnessEngine:
                 policy_rule_id = eval_res.matched_rule_id
                 policy_reason = eval_res.reason
 
+        audit_args = await self._scrub_arguments_for_audit(tc.arguments)
+
         await self.journal.emit(
             session_id,
             turn_id,
@@ -381,7 +476,7 @@ class AgentHarnessEngine:
             {
                 "tool_call_id": tc.id,
                 "tool_name": tc.name,
-                "arguments": tc.arguments,
+                "arguments": audit_args,
                 "risk_level": reg.spec.risk_level.value,
             },
         )
@@ -391,7 +486,7 @@ class AgentHarnessEngine:
             req = self.approval_broker.create_request(
                 session_id=session_id,
                 turn_id=turn_id,
-                tool_call=tc,
+                tool_call=tc.model_copy(update={"arguments": audit_args}),
                 reason=policy_reason
                 or f"Tool '{tc.name}' is marked HIGH risk and requires explicit approval.",
                 requester_id=principal.user_id if principal else "anonymous",
@@ -399,34 +494,49 @@ class AgentHarnessEngine:
                 required_roles=policy_required_roles,
                 policy_rule_id=policy_rule_id,
             )
-            if self.telemetry is not None:
-                self.telemetry.set_active_approvals(len(self.approval_broker.list_pending()))
-            await self.journal.emit(
-                session_id,
-                turn_id,
-                EventType.APPROVAL_REQUIRED,
-                {
-                    "approval_id": req.approval_id,
-                    "session_id": session_id,
-                    "turn_id": turn_id,
-                    "tool_name": tc.name,
-                    "arguments": tc.arguments,
-                    "reason": req.reason,
-                    "requester_id": req.requester_id,
-                    "tenant_id": req.tenant_id,
-                    "required_roles": req.required_roles,
-                    "policy_rule_id": req.policy_rule_id,
-                },
-            )
             try:
+                register_fn = getattr(self.approval_broker, "register_pending", None)
+                if callable(register_fn):
+                    await register_fn(
+                        req,
+                        timeout_seconds=self.config.approval_timeout_seconds,
+                    )
+                if self.telemetry is not None:
+                    self.telemetry.set_active_approvals(
+                        len(self.approval_broker.list_pending())
+                    )
+                await self.journal.emit(
+                    session_id,
+                    turn_id,
+                    EventType.APPROVAL_REQUIRED,
+                    {
+                        "approval_id": req.approval_id,
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "tool_name": tc.name,
+                        "arguments": audit_args,
+                        "reason": req.reason,
+                        "requester_id": req.requester_id,
+                        "tenant_id": req.tenant_id,
+                        "required_roles": req.required_roles,
+                        "policy_rule_id": req.policy_rule_id,
+                    },
+                )
                 decision = await self.approval_broker.wait_for_decision(
                     req=req,
                     cancellation=cancellation,
                     timeout_seconds=self.config.approval_timeout_seconds,
                 )
+            except BaseException:
+                cancel_pending_fn = getattr(self.approval_broker, "cancel_pending", None)
+                if callable(cancel_pending_fn):
+                    await cancel_pending_fn(req.approval_id)
+                raise
             finally:
                 if self.telemetry is not None:
-                    self.telemetry.set_active_approvals(len(self.approval_broker.list_pending()))
+                    self.telemetry.set_active_approvals(
+                        len(self.approval_broker.list_pending())
+                    )
             await self.journal.emit(
                 session_id,
                 turn_id,
@@ -470,13 +580,13 @@ class AgentHarnessEngine:
         )
 
         with span_cm:
-            async with semaphore:
+            acquired_sem = False
+            try:
+                await self._acquire_semaphore_with_cancellation(semaphore, cancellation)
+                acquired_sem = True
                 for _ in range(attempts):
                     cancellation.raise_if_cancelled()
-                    if (
-                        self.steering_queue is not None
-                        and self.steering_queue.has_steer(session_id)
-                    ):
+                    if await self._has_pending_steer(session_id):
                         res = ToolResult(
                             tool_call_id=tc.id,
                             tool_name=tc.name,
@@ -511,6 +621,9 @@ class AgentHarnessEngine:
                         raise
                     except Exception as exc:
                         last_err = exc
+            finally:
+                if acquired_sem:
+                    semaphore.release()
 
         err_type = "timeout" if isinstance(last_err, asyncio.TimeoutError) else type(last_err).__name__
         res = ToolResult(
@@ -738,10 +851,19 @@ class AgentHarnessEngine:
         session_id: str,
         turn_id: str,
         messages: list[Message],
+        cancellation: CancellationToken | None = None,
     ) -> list[Message]:
-        messages, stats = await self.compressor.acompress(
-            messages, summary_llm=self.summary_llm
-        )
+        if _supports_kwarg(self.compressor.acompress, "cancellation"):
+            messages, stats = await self.compressor.acompress(
+                messages,
+                summary_llm=self.summary_llm,
+                cancellation=cancellation,
+            )
+        else:
+            messages, stats = await self.compressor.acompress(
+                messages,
+                summary_llm=self.summary_llm,
+            )
         if stats["messages_folded"] > 0:
             await self.journal.emit(
                 session_id,
@@ -750,11 +872,18 @@ class AgentHarnessEngine:
                 stats,
             )
             summary_body = self._extract_compaction_summary(messages)
+            preserved_recent = [
+                m.model_dump() for m in messages if m.role != "system"
+            ]
             await self.journal.emit(
                 session_id,
                 turn_id,
                 EventType.COMPACTION_ANCHOR,
-                {"summary": summary_body, **stats},
+                {
+                    "summary": summary_body,
+                    "preserved_recent": preserved_recent,
+                    **stats,
+                },
             )
         return messages
 
@@ -831,17 +960,19 @@ class AgentHarnessEngine:
         length_recoveries = 0
         length_continuation_parts: list[str] = []
 
-        sub_ctx = (
-            self.subagent_manager.bind_parent_context(
-                session_id=session_id,
-                turn_id=turn_id,
-                cancellation=cancel,
-                allowed_tools=allowed_tools,
-                parent_engine=self,
-            )
-            if self.subagent_manager is not None
-            else nullcontext()
-        )
+        if self.subagent_manager is not None:
+            bind_kwargs: dict[str, Any] = {
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "cancellation": cancel,
+                "allowed_tools": allowed_tools,
+                "parent_engine": self,
+            }
+            if _supports_kwarg(self.subagent_manager.bind_parent_context, "on_usage"):
+                bind_kwargs["on_usage"] = budget.record
+            sub_ctx = self.subagent_manager.bind_parent_context(**bind_kwargs)
+        else:
+            sub_ctx = nullcontext()
         turn_span = (
             self.telemetry.start_span(
                 "pyharness.turn",
@@ -885,7 +1016,7 @@ class AgentHarnessEngine:
                     # Step A: Context window guard & incremental (or LLM-assisted) compression
                     if self.compressor.should_compress(messages):
                         messages = await self._compress_and_anchor(
-                            session_id, turn_id, messages
+                            session_id, turn_id, messages, cancellation=cancel
                         )
 
                     # Step B: Build per-turn transient prompt view + tool scope + run hooks
@@ -982,7 +1113,7 @@ class AgentHarnessEngine:
                             or len(messages) > self.config.keep_recent_messages + 2
                         ):
                             messages = await self._compress_and_anchor(
-                                session_id, turn_id, messages
+                                session_id, turn_id, messages, cancellation=cancel
                             )
                         messages.append(
                             Message(
@@ -999,10 +1130,8 @@ class AgentHarnessEngine:
                     # Step D: Final answer (no tool calls)
                     if not tool_calls:
                         # 1. Check late mid-turn steer before completing
-                        if (
-                            self.steering_queue is not None
-                            and self.steering_queue.has_steer(session_id)
-                        ):
+                        steers = await self._drain_steers(session_id)
+                        if steers:
                             messages.append(Message(role="assistant", content=full_content))
                             if not emitted_token_delta and full_content:
                                 await self.journal.emit(
@@ -1011,7 +1140,6 @@ class AgentHarnessEngine:
                                     EventType.TOKEN_DELTA,
                                     {"content": full_content},
                                 )
-                            steers = self.steering_queue.pop_all_steers(session_id)
                             for st in steers:
                                 await self.journal.emit(
                                     session_id,
@@ -1030,10 +1158,8 @@ class AgentHarnessEngine:
                             continue
 
                         # 2. Check queued post-turn follow-ups before completing
-                        if (
-                            self.steering_queue is not None
-                            and self.steering_queue.has_followup(session_id)
-                        ):
+                        fu = await self._pop_followup(session_id)
+                        if fu is not None:
                             messages.append(Message(role="assistant", content=full_content))
                             if not emitted_token_delta and full_content:
                                 await self.journal.emit(
@@ -1042,26 +1168,24 @@ class AgentHarnessEngine:
                                     EventType.TOKEN_DELTA,
                                     {"content": full_content},
                                 )
-                            fu = self.steering_queue.pop_followup(session_id)
-                            if fu is not None:
-                                await self.journal.emit(
-                                    session_id,
-                                    turn_id,
-                                    EventType.FOLLOWUP_ENQUEUED,
-                                    {"message_id": fu.message_id, "content": fu.content},
-                                )
-                                await self.journal.emit(
-                                    session_id,
-                                    turn_id,
-                                    EventType.TOKEN_DELTA,
-                                    {"content": "\n\n---\n\n"},
-                                )
-                                messages.append(Message(role="user", content=fu.content))
-                                length_continuation_parts.clear()
-                                length_recoveries = 0
-                                consecutive_errors = 0
-                                step_limit = min(step_ceiling, step + self.config.max_steps)
-                                continue
+                            await self.journal.emit(
+                                session_id,
+                                turn_id,
+                                EventType.FOLLOWUP_ENQUEUED,
+                                {"message_id": fu.message_id, "content": fu.content},
+                            )
+                            await self.journal.emit(
+                                session_id,
+                                turn_id,
+                                EventType.TOKEN_DELTA,
+                                {"content": "\n\n---\n\n"},
+                            )
+                            messages.append(Message(role="user", content=fu.content))
+                            length_continuation_parts.clear()
+                            length_recoveries = 0
+                            consecutive_errors = 0
+                            step_limit = min(step_ceiling, step + self.config.max_steps)
+                            continue
 
                         combined_answer = "".join([*length_continuation_parts, full_content])
                         messages.append(Message(role="assistant", content=full_content))
@@ -1103,8 +1227,8 @@ class AgentHarnessEngine:
                             tool_calls=tool_calls,
                         )
                     )
-                    tool_results: list[ToolResult] = await asyncio.gather(
-                        *(
+                    tool_tasks: list[asyncio.Task[ToolResult]] = [
+                        asyncio.create_task(
                             self._execute_single_tool(
                                 session_id=session_id,
                                 turn_id=turn_id,
@@ -1113,9 +1237,17 @@ class AgentHarnessEngine:
                                 cancellation=cancel,
                                 allowed_tools=allowed_tools,
                             )
-                            for tc in tool_calls
                         )
-                    )
+                        for tc in tool_calls
+                    ]
+                    try:
+                        tool_results = list(await asyncio.gather(*tool_tasks))
+                    except BaseException:
+                        for t in tool_tasks:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*tool_tasks, return_exceptions=True)
+                        raise
 
                     step_had_error = False
                     for tr in tool_results:
@@ -1130,25 +1262,49 @@ class AgentHarnessEngine:
                         if tr.is_error:
                             step_had_error = True
 
+                    # Enforce parent turn token budget if child subagents pushed usage over cap
+                    if budget.is_exceeded:
+                        msg = (
+                            f"Token budget exceeded: {budget.usage.total_tokens} > "
+                            f"{self.config.max_tokens_per_turn}"
+                        )
+                        await self.journal.emit(
+                            session_id,
+                            turn_id,
+                            EventType.TURN_COMPLETE,
+                            {"status": TurnStatus.BUDGET_EXCEEDED.value, "reason": msg},
+                        )
+                        return _finish(
+                            TurnResult(
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                status=TurnStatus.BUDGET_EXCEEDED,
+                                steps_executed=steps,
+                                usage=budget.usage,
+                                total_duration_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
+                                error_message=msg,
+                                messages=messages,
+                            )
+                        )
+
                     # Drain mid-turn steering directives queued during tool execution
-                    if self.steering_queue is not None:
-                        steers = self.steering_queue.pop_all_steers(session_id)
-                        if steers:
-                            for st in steers:
-                                await self.journal.emit(
-                                    session_id,
-                                    turn_id,
-                                    EventType.TURN_STEERED,
-                                    {
-                                        "message_id": st.message_id,
-                                        "content": st.content,
-                                        "step": step,
-                                    },
-                                )
-                                messages.append(Message(role="user", content=st.content))
-                            consecutive_errors = 0
-                            step_limit = min(step_ceiling, max(step_limit, step + 2))
-                            continue
+                    steers = await self._drain_steers(session_id)
+                    if steers:
+                        for st in steers:
+                            await self.journal.emit(
+                                session_id,
+                                turn_id,
+                                EventType.TURN_STEERED,
+                                {
+                                    "message_id": st.message_id,
+                                    "content": st.content,
+                                    "step": step,
+                                },
+                            )
+                            messages.append(Message(role="user", content=st.content))
+                        consecutive_errors = 0
+                        step_limit = min(step_ceiling, max(step_limit, step + 2))
+                        continue
 
                     # Step F: Self-Correction loop accounting & breaker
                     if step_had_error:
@@ -1222,6 +1378,52 @@ class AgentHarnessEngine:
                         session_id=session_id,
                         turn_id=turn_id,
                         status=TurnStatus.CANCELLED,
+                        steps_executed=steps,
+                        usage=budget.usage,
+                        total_duration_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
+                        error_message=str(exc),
+                        messages=messages,
+                    )
+                )
+            except Exception as exc:
+                logger.exception(
+                    "AgentHarnessEngine.run_turn failed unexpectedly (session=%s, turn=%s)",
+                    session_id,
+                    turn_id,
+                )
+                try:
+                    await self.journal.emit(
+                        session_id,
+                        turn_id,
+                        EventType.ERROR,
+                        {
+                            "error": str(exc),
+                            "error_type": type(exc).__name__,
+                            "steps": steps,
+                        },
+                    )
+                    await self.journal.emit(
+                        session_id,
+                        turn_id,
+                        EventType.TURN_COMPLETE,
+                        {
+                            "status": TurnStatus.FAILED.value,
+                            "error": str(exc),
+                            "steps": steps,
+                            "usage": budget.usage.model_dump(),
+                        },
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to emit ERROR/TURN_COMPLETE journal events for failed turn %s",
+                        turn_id,
+                        exc_info=True,
+                    )
+                return _finish(
+                    TurnResult(
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        status=TurnStatus.FAILED,
                         steps_executed=steps,
                         usage=budget.usage,
                         total_duration_ms=round((time.perf_counter() - t_start) * 1000.0, 2),

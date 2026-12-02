@@ -30,6 +30,7 @@ _HEADING_STYLE_RE = re.compile(r"^(?:heading\s*|标题\s*|h)?([1-6])$", re.IGNOR
 _MARKDOWN_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+\S")
 _CELL_REF_RE = re.compile(r"^([A-Za-z]+)\d+$")
 _SHEET_NUM_RE = re.compile(r"sheet(\d+)\.xml$", re.IGNORECASE)
+_XML_DANGEROUS_DECL_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 
 def _local_name(tag: str) -> str:
@@ -89,28 +90,61 @@ class DocumentParser:
 
     Uses Python 3.11 standard library (`zipfile`, `xml.etree.ElementTree`, `csv`, `json`, `io`, `pathlib`)
     for Markdown, plain text, CSV, JSON, DOCX, and XLSX, plus optional lazy `pypdf` for PDFs.
+    Hardened against zip bombs, XML DTD/ENTITY payloads, sparse XLSX column explosion,
+    shared-string multiplication bombs, recursive DOCX SDT bombs, and binary mojibake.
     """
 
     SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
         {".md", ".markdown", ".txt", ".log", ".csv", ".json", ".docx", ".xlsx", ".pdf"}
     )
+    MAX_INPUT_BYTES: int = 16 * 1024 * 1024  # 16 MB raw input guard
     MAX_ZIP_XML_BYTES: int = 20 * 1024 * 1024  # 20 MB zip-bomb guard
+    MAX_ZIP_ENTRIES: int = 2000  # zip entry flood guard
+    MAX_XLSX_COL_INDEX: int = 16384  # Excel XFD max column count (0-based 0..16383)
+    MAX_XLSX_ACTIVE_COLS: int = 256  # max rendered active non-empty columns per sheet
+    MAX_ROWS_PER_TABLE: int = 20_000  # max rows per CSV/JSON/DOCX/XLSX table
+    MAX_OUTPUT_CHARS: int = 2_000_000  # 2M char output amplification guard
+    MAX_DOCX_NESTING_DEPTH: int = 64  # max recursive SDT nesting depth
 
     @staticmethod
     def _decode_text(data: bytes) -> str:
-        """Decode raw bytes trying UTF-8 (with/without BOM), GB18030, and Latin-1."""
-        for encoding in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
+        """
+        Decode raw text bytes cleanly:
+        - Detect UTF-32 / UTF-16 BOMs first.
+        - Reject binary files containing null bytes (`\\x00`).
+        - Try UTF-8-sig, UTF-8, GB18030, and CP1252 (no silent Latin-1 mojibake).
+        """
+        if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+            try:
+                return data.decode("utf-32")
+            except UnicodeDecodeError as exc:
+                raise DocumentParseError(f"Invalid UTF-32 text content: {exc}") from exc
+
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            try:
+                return data.decode("utf-16")
+            except UnicodeDecodeError as exc:
+                raise DocumentParseError(f"Invalid UTF-16 text content: {exc}") from exc
+
+        if b"\x00" in data:
+            raise DocumentParseError(
+                "Binary content containing null bytes cannot be decoded as plain text."
+            )
+
+        for encoding in ("utf-8-sig", "utf-8", "gb18030", "cp1252"):
             try:
                 return data.decode(encoding)
             except UnicodeDecodeError:
                 continue
-        return data.decode("utf-8", errors="replace")
+        raise DocumentParseError(
+            "Unable to decode document text with supported encodings (UTF-8/UTF-16/GB18030/CP1252)."
+        )
 
-    @staticmethod
-    def _rows_to_markdown_table(rows: list[list[str]]) -> str:
+    @classmethod
+    def _rows_to_markdown_table(cls, rows: list[list[str]]) -> str:
         """Convert 2D cell rows into a valid, column-normalized GFM pipe table."""
         cleaned_rows: list[list[str]] = []
-        for row in rows:
+        for row in rows[: cls.MAX_ROWS_PER_TABLE]:
             cleaned = [
                 re.sub(r"\s*\r?\n\s*", " ", str(cell)).strip().replace("|", r"\|")
                 for cell in row
@@ -131,18 +165,33 @@ class DocumentParser:
         body_lines = ["| " + " | ".join(r) + " |" for r in normalized[1:]]
         return "\n".join([header, separator, *body_lines])
 
-    @staticmethod
-    def _col_ref_to_index(cell_ref: str | None) -> int | None:
+    @classmethod
+    def _col_ref_to_index(cls, cell_ref: str | None) -> int | None:
         """Convert an Excel A1-style cell coordinate (e.g. 'AA12') into a 0-based column index."""
         if not cell_ref:
             return None
         m = _CELL_REF_RE.match(cell_ref.strip())
         if not m:
             return None
+        letters = m.group(1).upper()
+        if len(letters) > 6:
+            # Guaranteed far beyond Excel's XFD (3 letters, max 16384 columns)
+            raise DocumentParseError(
+                f"XLSX cell column reference '{cell_ref}' exceeds maximum allowed column index ({cls.MAX_XLSX_COL_INDEX})."
+            )
         col = 0
-        for ch in m.group(1).upper():
+        for ch in letters:
             col = col * 26 + (ord(ch) - ord("A") + 1)
         return col - 1
+
+    @classmethod
+    def _validate_zip_entry_count(cls, zf: zipfile.ZipFile, kind: str) -> set[str]:
+        infos = zf.infolist()
+        if len(infos) > cls.MAX_ZIP_ENTRIES:
+            raise DocumentParseError(
+                f"{kind} archive contains too many entries ({len(infos)} > {cls.MAX_ZIP_ENTRIES})."
+            )
+        return {info.filename for info in infos}
 
     @classmethod
     def _read_zip_member_safe(
@@ -180,6 +229,12 @@ class DocumentParser:
 
     @classmethod
     def _parse_xml_bytes(cls, raw: bytes, label: str) -> ET.Element:
+        if _XML_DANGEROUS_DECL_RE.search(raw) or _XML_DANGEROUS_DECL_RE.search(
+            raw.replace(b"\x00", b"")
+        ):
+            raise DocumentParseError(
+                f"Disallowed XML DOCTYPE/ENTITY declaration detected in '{label}'."
+            )
         try:
             return ET.fromstring(raw)
         except ET.ParseError as exc:
@@ -188,6 +243,10 @@ class DocumentParser:
     @classmethod
     def _parse_markdown(cls, data: bytes) -> tuple[str, int, list[str]]:
         text = cls._decode_text(data).replace("\r\n", "\n").replace("\r", "\n").strip()
+        if len(text) > cls.MAX_OUTPUT_CHARS:
+            raise DocumentParseError(
+                f"Markdown document exceeds maximum output size ({cls.MAX_OUTPUT_CHARS} characters)."
+            )
         return text, 1, []
 
     @classmethod
@@ -197,19 +256,39 @@ class DocumentParser:
             raise DocumentParseError("Document contains no extractable text.")
         if not _MARKDOWN_HEADING_RE.search(text):
             text = f"# {stem}\n\n{text}"
+        if len(text) > cls.MAX_OUTPUT_CHARS:
+            raise DocumentParseError(
+                f"Text document exceeds maximum output size ({cls.MAX_OUTPUT_CHARS} characters)."
+            )
         return text, 1, []
 
     @classmethod
     def _parse_csv(cls, data: bytes, stem: str) -> tuple[str, int, list[str]]:
         decoded = cls._decode_text(data)
+        warnings: list[str] = []
+        rows: list[list[str]] = []
+        cumulative_chars = 0
         try:
-            rows = list(csv.reader(io.StringIO(decoded, newline="")))
+            reader = csv.reader(io.StringIO(decoded, newline=""))
+            for row in reader:
+                if len(rows) >= cls.MAX_ROWS_PER_TABLE:
+                    warnings.append(
+                        f"CSV table truncated at {cls.MAX_ROWS_PER_TABLE} rows."
+                    )
+                    break
+                row_chars = sum(len(cell) + 3 for cell in row)
+                cumulative_chars += row_chars
+                if cumulative_chars > cls.MAX_OUTPUT_CHARS:
+                    raise DocumentParseError(
+                        f"CSV document output exceeded maximum allowed size ({cls.MAX_OUTPUT_CHARS} characters)."
+                    )
+                rows.append(row)
         except csv.Error as exc:
             raise DocumentParseError(f"Invalid CSV document: {exc}") from exc
         table_md = cls._rows_to_markdown_table(rows)
         if not table_md:
             raise DocumentParseError("Document contains no extractable text.")
-        return f"# {stem}\n\n{table_md}", 1, []
+        return f"# {stem}\n\n{table_md}", 1, warnings
 
     @classmethod
     def _parse_json(cls, data: bytes, stem: str) -> tuple[str, int, list[str]]:
@@ -227,24 +306,39 @@ class DocumentParser:
             and all(isinstance(item, dict) and item for item in obj)
             and all(all(isinstance(v, scalars) for v in item.values()) for item in obj)
         ):
+            items_to_render = obj
+            if len(obj) > cls.MAX_ROWS_PER_TABLE - 1:
+                items_to_render = obj[: cls.MAX_ROWS_PER_TABLE - 1]
+                warnings.append(
+                    f"JSON array table truncated at {cls.MAX_ROWS_PER_TABLE - 1} data rows."
+                )
             columns: list[str] = []
             seen: set[str] = set()
-            for item in obj:
+            for item in items_to_render:
                 for key in item.keys():
                     key_str = str(key)
                     if key_str not in seen:
                         seen.add(key_str)
                         columns.append(key_str)
             rows: list[list[str]] = [columns]
-            for item in obj:
-                rows.append(
-                    ["" if item.get(col) is None else str(item.get(col)) for col in columns]
-                )
+            cumulative_chars = sum(len(c) + 3 for c in columns)
+            for item in items_to_render:
+                row = ["" if item.get(col) is None else str(item.get(col)) for col in columns]
+                cumulative_chars += sum(len(cell) + 3 for cell in row)
+                if cumulative_chars > cls.MAX_OUTPUT_CHARS:
+                    raise DocumentParseError(
+                        f"JSON document output exceeded maximum allowed size ({cls.MAX_OUTPUT_CHARS} characters)."
+                    )
+                rows.append(row)
             table_md = cls._rows_to_markdown_table(rows)
             if table_md:
                 return f"# {stem}\n\n{table_md}", 1, warnings
 
         formatted = json.dumps(obj, ensure_ascii=False, indent=2)
+        if len(formatted) > cls.MAX_OUTPUT_CHARS:
+            raise DocumentParseError(
+                f"JSON document output exceeded maximum allowed size ({cls.MAX_OUTPUT_CHARS} characters)."
+            )
         return f"# {stem}\n\n```json\n{formatted}\n```", 1, warnings
 
     @classmethod
@@ -295,6 +389,8 @@ class DocumentParser:
         for tr in tbl_elem:
             if _local_name(tr.tag) != "tr":
                 continue
+            if len(rows) >= cls.MAX_ROWS_PER_TABLE:
+                break
             row_cells: list[str] = []
             for tc in tr:
                 if _local_name(tc.tag) != "tc":
@@ -325,21 +421,47 @@ class DocumentParser:
         container: ET.Element,
         style_names: dict[str, str],
         blocks: list[str],
+        *,
+        depth: int = 0,
+        max_depth: int = 64,
+        char_budget: list[int] | None = None,
     ) -> None:
+        if depth > max_depth:
+            raise DocumentParseError(
+                f"DOCX container nesting depth exceeded maximum limit ({max_depth})."
+            )
+        budget = char_budget if char_budget is not None else [0]
         for child in container:
             local = _local_name(child.tag)
             if local == "p":
                 p_md = cls._extract_docx_paragraph(child, style_names)
                 if p_md:
+                    budget[0] += len(p_md) + 2
+                    if budget[0] > cls.MAX_OUTPUT_CHARS:
+                        raise DocumentParseError(
+                            f"DOCX output exceeded maximum allowed size ({cls.MAX_OUTPUT_CHARS} characters)."
+                        )
                     blocks.append(p_md)
             elif local == "tbl":
                 tbl_md = cls._extract_docx_table(child)
                 if tbl_md:
+                    budget[0] += len(tbl_md) + 2
+                    if budget[0] > cls.MAX_OUTPUT_CHARS:
+                        raise DocumentParseError(
+                            f"DOCX output exceeded maximum allowed size ({cls.MAX_OUTPUT_CHARS} characters)."
+                        )
                     blocks.append(tbl_md)
             elif local == "sdt":
                 for sub in child:
                     if _local_name(sub.tag) == "sdtContent":
-                        cls._walk_docx_container(sub, style_names, blocks)
+                        cls._walk_docx_container(
+                            sub,
+                            style_names,
+                            blocks,
+                            depth=depth + 1,
+                            max_depth=max_depth,
+                            char_budget=budget,
+                        )
 
     @classmethod
     def _parse_docx(cls, data: bytes) -> tuple[str, int, list[str]]:
@@ -350,7 +472,7 @@ class DocumentParser:
             raise DocumentParseError(f"Invalid DOCX archive: {exc}") from exc
 
         with zf:
-            names = set(zf.namelist())
+            names = cls._validate_zip_entry_count(zf, "DOCX")
             if "word/document.xml" not in names:
                 raise DocumentParseError("Invalid DOCX archive: missing 'word/document.xml'.")
 
@@ -405,7 +527,14 @@ class DocumentParser:
             raise DocumentParseError("Invalid DOCX document: missing '<w:body>'.")
 
         blocks: list[str] = []
-        cls._walk_docx_container(body, style_names, blocks)
+        cls._walk_docx_container(
+            body,
+            style_names,
+            blocks,
+            depth=0,
+            max_depth=cls.MAX_DOCX_NESTING_DEPTH,
+            char_budget=[0],
+        )
 
         if page_count == 1:
             explicit_breaks = 0
@@ -503,7 +632,7 @@ class DocumentParser:
             raise DocumentParseError(f"Invalid XLSX archive: {exc}") from exc
 
         with zf:
-            names = set(zf.namelist())
+            names = cls._validate_zip_entry_count(zf, "XLSX")
             remaining = cls.MAX_ZIP_XML_BYTES
 
             shared_strings: list[str] = []
@@ -522,18 +651,22 @@ class DocumentParser:
                 raise DocumentParseError("Invalid XLSX archive: no worksheets found.")
 
             sheet_sections: list[str] = []
+            cumulative_chars = len(stem) + 4
             for sheet_name, member_path in sheet_entries:
                 sheet_bytes = cls._read_zip_member_safe(zf, member_path, max_bytes=remaining)
                 remaining -= len(sheet_bytes)
                 sheet_root = cls._parse_xml_bytes(sheet_bytes, member_path)
 
                 sparse_rows: list[dict[int, str]] = []
-                min_col: int | None = None
-                max_col = -1
+                active_cols: set[int] = set()
+                row_limit_hit = False
 
                 for row_el in sheet_root.iter():
                     if _local_name(row_el.tag) != "row":
                         continue
+                    if len(sparse_rows) >= cls.MAX_ROWS_PER_TABLE:
+                        row_limit_hit = True
+                        break
                     row_map: dict[int, str] = {}
                     next_col = 0
                     for cell_el in row_el:
@@ -542,6 +675,11 @@ class DocumentParser:
                         ref = _get_attr(cell_el, "r")
                         parsed_col = cls._col_ref_to_index(ref)
                         col_idx = parsed_col if parsed_col is not None else next_col
+                        if col_idx < 0 or col_idx >= cls.MAX_XLSX_COL_INDEX:
+                            raise DocumentParseError(
+                                f"Sheet '{sheet_name}' cell column index {col_idx} exceeds "
+                                f"maximum allowed column index ({cls.MAX_XLSX_COL_INDEX})."
+                            )
                         next_col = col_idx + 1
 
                         cell_type = (_get_attr(cell_el, "t") or "").strip()
@@ -562,6 +700,8 @@ class DocumentParser:
                                 if cell_type == "s":
                                     try:
                                         s_idx = int(raw_v.strip())
+                                        if s_idx < 0:
+                                            raise IndexError("Negative shared string index")
                                         val_text = shared_strings[s_idx]
                                     except (ValueError, IndexError):
                                         warnings.append(
@@ -574,26 +714,49 @@ class DocumentParser:
                                     val_text = raw_v
 
                         if val_text.strip():
+                            cumulative_chars += len(val_text) + 3
+                            if cumulative_chars > cls.MAX_OUTPUT_CHARS:
+                                raise DocumentParseError(
+                                    f"XLSX parsed output exceeded maximum allowed size "
+                                    f"({cls.MAX_OUTPUT_CHARS} characters)."
+                                )
                             row_map[col_idx] = val_text
-                            if min_col is None or col_idx < min_col:
-                                min_col = col_idx
-                            if col_idx > max_col:
-                                max_col = col_idx
+                            active_cols.add(col_idx)
 
                     if row_map:
                         sparse_rows.append(row_map)
 
-                if not sparse_rows or min_col is None or max_col < min_col:
+                if row_limit_hit:
+                    warnings.append(
+                        f"Sheet '{sheet_name}' truncated at {cls.MAX_ROWS_PER_TABLE} rows."
+                    )
+
+                if not sparse_rows or not active_cols:
                     warnings.append(f"Sheet '{sheet_name}' contained no extractable data.")
                     continue
 
-                dense_rows = [
-                    [row_map.get(c, "") for c in range(min_col, max_col + 1)]
+                sorted_cols = sorted(active_cols)
+                if len(sorted_cols) > cls.MAX_XLSX_ACTIVE_COLS:
+                    warnings.append(
+                        f"Sheet '{sheet_name}' truncated from {len(sorted_cols)} to "
+                        f"{cls.MAX_XLSX_ACTIVE_COLS} active columns."
+                    )
+                    sorted_cols = sorted_cols[: cls.MAX_XLSX_ACTIVE_COLS]
+
+                # Render ONLY active non-empty columns (never dense `range(min_col, max_col + 1)`)
+                projected_rows = [
+                    [row_map.get(c, "") for c in sorted_cols]
                     for row_map in sparse_rows
                 ]
-                table_md = cls._rows_to_markdown_table(dense_rows)
+                table_md = cls._rows_to_markdown_table(projected_rows)
                 if table_md:
-                    sheet_sections.append(f"## Sheet: {sheet_name}\n\n{table_md}")
+                    section = f"## Sheet: {sheet_name}\n\n{table_md}"
+                    if sum(len(s) for s in sheet_sections) + len(section) > cls.MAX_OUTPUT_CHARS:
+                        raise DocumentParseError(
+                            f"XLSX parsed output exceeded maximum allowed size "
+                            f"({cls.MAX_OUTPUT_CHARS} characters)."
+                        )
+                    sheet_sections.append(section)
 
         if not sheet_sections:
             raise DocumentParseError("Document contains no extractable text.")
@@ -618,6 +781,7 @@ class DocumentParser:
             raise DocumentParseError(f"Invalid PDF document: {exc}") from exc
 
         page_sections: list[str] = []
+        cumulative_chars = len(stem) + 4
         total_pages = len(reader.pages)
         for idx, page in enumerate(reader.pages, start=1):
             try:
@@ -626,7 +790,13 @@ class DocumentParser:
                 warnings.append(f"Failed to extract text from page {idx}: {exc}")
                 continue
             if page_text:
-                page_sections.append(f"## Page {idx}\n\n{page_text}")
+                section = f"## Page {idx}\n\n{page_text}"
+                cumulative_chars += len(section) + 2
+                if cumulative_chars > cls.MAX_OUTPUT_CHARS:
+                    raise DocumentParseError(
+                        f"PDF parsed output exceeded maximum allowed size ({cls.MAX_OUTPUT_CHARS} characters)."
+                    )
+                page_sections.append(section)
             else:
                 warnings.append(f"Page {idx} contained no extractable text.")
 
@@ -641,6 +811,10 @@ class DocumentParser:
         """Parse uploaded document bytes into clean, structure-preserving Markdown."""
         if not data:
             raise DocumentParseError("Document content is empty.")
+        if len(data) > cls.MAX_INPUT_BYTES:
+            raise DocumentParseError(
+                f"Document size ({len(data)} bytes) exceeds maximum allowed limit ({cls.MAX_INPUT_BYTES} bytes)."
+            )
 
         path = Path(filename or "")
         ext = path.suffix.lower()
@@ -678,6 +852,10 @@ class DocumentParser:
 
         if not md.strip():
             raise DocumentParseError("Document contains no extractable text.")
+        if len(md) > cls.MAX_OUTPUT_CHARS:
+            raise DocumentParseError(
+                f"Parsed document output ({len(md)} chars) exceeds maximum allowed limit ({cls.MAX_OUTPUT_CHARS} chars)."
+            )
 
         return ParsedDocument(
             filename=path.name or filename,
@@ -694,4 +872,9 @@ class DocumentParser:
         file_path = Path(path)
         if not file_path.is_file():
             raise DocumentParseError(f"Document file not found: '{file_path}'.")
+        size = file_path.stat().st_size
+        if size > cls.MAX_INPUT_BYTES:
+            raise DocumentParseError(
+                f"Document file '{file_path.name}' ({size} bytes) exceeds maximum allowed limit ({cls.MAX_INPUT_BYTES} bytes)."
+            )
         return cls.parse_bytes(file_path.read_bytes(), file_path.name)

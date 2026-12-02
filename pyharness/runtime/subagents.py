@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -17,7 +18,8 @@ from pyharness.runtime.engine import (
 from pyharness.runtime.event_journal import EventJournal
 from pyharness.runtime.governance import ApprovalBroker, CancellationToken
 from pyharness.runtime.llm_client import BaseLLMClient
-from pyharness.runtime.schemas import EventType, Message, RiskLevel, ToolSpec
+from pyharness.runtime.schemas import EventType, Message, RiskLevel, TokenUsage, ToolSpec
+from pyharness.security.auth import current_principal
 
 _subagent_depth: ContextVar[int] = ContextVar("pyharness_subagent_depth", default=0)
 _parent_session_id: ContextVar[str | None] = ContextVar(
@@ -37,6 +39,9 @@ _parent_denied_tools: ContextVar[set[str] | frozenset[str] | None] = ContextVar(
 )
 _parent_engine_ctx: ContextVar[AgentHarnessEngine | None] = ContextVar(
     "pyharness_subagent_parent_engine", default=None
+)
+_parent_usage_recorder: ContextVar[Callable[[TokenUsage], None] | None] = ContextVar(
+    "pyharness_subagent_parent_usage_recorder", default=None
 )
 
 
@@ -115,6 +120,7 @@ class SubagentManager:
         policy_engine: Any | None = None,
         telemetry: Any | None = None,
         parent_engine_getter: Callable[[], AgentHarnessEngine | None] | None = None,
+        max_continuable_sessions: int = 256,
     ) -> None:
         self.llm = llm
         self.tools = tools
@@ -130,7 +136,10 @@ class SubagentManager:
         self.telemetry = telemetry
         self._parent_engine: AgentHarnessEngine | None = None
         self._parent_engine_getter = parent_engine_getter
-        self._continuable_histories: dict[str, list[Message]] = {}
+        self.max_continuable_sessions = max(1, int(max_continuable_sessions))
+        self._continuable_histories: OrderedDict[tuple[str, str], list[Message]] = OrderedDict()
+        self._session_children: dict[str, set[tuple[str, str]]] = {}
+        self._registered_tool_registries: list[ToolRegistry] = []
 
     def attach_parent_engine(self, engine: AgentHarnessEngine) -> None:
         """Attach the parent engine so child subagents inherit PolicyEngine, hooks, and telemetry."""
@@ -170,13 +179,79 @@ class SubagentManager:
 
     def register_profile(self, profile: SubagentProfile) -> None:
         self.profiles[profile.name] = profile
+        self._refresh_delegate_tool_specs()
 
     def list_profiles(self) -> list[SubagentProfile]:
         return list(self.profiles.values())
 
-    def get_continuable_history(self, subagent_session_id: str) -> list[Message] | None:
-        hist = self._continuable_histories.get(subagent_session_id)
-        return list(hist) if hist is not None else None
+    @staticmethod
+    def _resolve_tenant_id(tenant_id: str | None = None) -> str:
+        if tenant_id is not None and tenant_id.strip():
+            return tenant_id.strip()
+        principal = current_principal.get()
+        return principal.tenant_id if principal is not None else "default"
+
+    def _lookup_continuable_history(
+        self,
+        subagent_session_id: str,
+        *,
+        tenant_id: str,
+    ) -> list[Message] | None:
+        key = (tenant_id, subagent_session_id)
+        if key in self._continuable_histories:
+            self._continuable_histories.move_to_end(key)
+            return list(self._continuable_histories[key])
+        for owner_tenant, sid in self._continuable_histories:
+            if sid == subagent_session_id and owner_tenant != tenant_id:
+                raise PermissionError(
+                    f"Cross-tenant access denied for continuable subagent session '{subagent_session_id}'."
+                )
+        return None
+
+    def _store_continuable_history(
+        self,
+        *,
+        tenant_id: str,
+        parent_session_id: str,
+        child_session_id: str,
+        messages: list[Message],
+    ) -> None:
+        key = (tenant_id, child_session_id)
+        self._continuable_histories[key] = list(messages)
+        self._continuable_histories.move_to_end(key)
+        self._session_children.setdefault(parent_session_id, set()).add(key)
+        while len(self._continuable_histories) > self.max_continuable_sessions:
+            evicted_key, _ = self._continuable_histories.popitem(last=False)
+            for children in self._session_children.values():
+                children.discard(evicted_key)
+
+    def get_continuable_history(
+        self,
+        subagent_session_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[Message] | None:
+        eff_tenant = self._resolve_tenant_id(tenant_id)
+        return self._lookup_continuable_history(
+            subagent_session_id, tenant_id=eff_tenant
+        )
+
+    def clear_session_histories(self, parent_session_id: str) -> int:
+        """Remove all continuable subagent histories associated with `parent_session_id`."""
+        removed_keys: set[tuple[str, str]] = set(
+            self._session_children.pop(parent_session_id, set())
+        )
+        prefix = f"{parent_session_id}::"
+        for key in list(self._continuable_histories.keys()):
+            _, sid = key
+            if sid == parent_session_id or sid.startswith(prefix):
+                removed_keys.add(key)
+
+        removed = 0
+        for key in removed_keys:
+            if self._continuable_histories.pop(key, None) is not None:
+                removed += 1
+        return removed
 
     @contextmanager
     def bind_parent_context(
@@ -188,27 +263,33 @@ class SubagentManager:
         depth: int | None = None,
         denied_tools: set[str] | frozenset[str] | None = None,
         parent_engine: AgentHarnessEngine | None = None,
+        on_usage: Callable[[TokenUsage], None] | None = None,
     ) -> Iterator[None]:
         """
         Bind the active parent turn execution context so tool-invoked `delegate_subagent`
         inherits session lineage, cancellation token, tool scoping, governance hooks/policies,
-        and recursion depth.
+        usage accounting callback, and recursion depth.
         """
         t_sid = _parent_session_id.set(session_id)
         t_tid = _parent_turn_id.set(turn_id)
         t_cancel = _parent_cancellation.set(cancellation)
         t_allowed = _parent_allowed_tools.set(allowed_tools)
-        t_denied = _parent_denied_tools.set(denied_tools)
+        # Preserve inherited deny-list at depth 2+ when caller doesn't override denied_tools
+        t_denied = _parent_denied_tools.set(denied_tools) if denied_tools is not None else None
         t_depth = _subagent_depth.set(depth) if depth is not None else None
         t_engine = _parent_engine_ctx.set(parent_engine) if parent_engine is not None else None
+        t_usage = _parent_usage_recorder.set(on_usage) if on_usage is not None else None
         try:
             yield
         finally:
+            if t_usage is not None:
+                _parent_usage_recorder.reset(t_usage)
             if t_engine is not None:
                 _parent_engine_ctx.reset(t_engine)
             if t_depth is not None:
                 _subagent_depth.reset(t_depth)
-            _parent_denied_tools.reset(t_denied)
+            if t_denied is not None:
+                _parent_denied_tools.reset(t_denied)
             _parent_allowed_tools.reset(t_allowed)
             _parent_cancellation.reset(t_cancel)
             _parent_turn_id.reset(t_tid)
@@ -286,6 +367,8 @@ class SubagentManager:
         parent_sid = _parent_session_id.get() or "root"
         parent_tid = _parent_turn_id.get() or "root_turn"
         parent_cancel = _parent_cancellation.get()
+        parent_usage_cb = _parent_usage_recorder.get()
+        tenant_id = self._resolve_tenant_id()
 
         effective_tools = self._compute_effective_tools(
             prof=prof,
@@ -302,8 +385,10 @@ class SubagentManager:
             )
 
         child_history: list[Message] | None = None
-        if mode == "continuable" and child_sid in self._continuable_histories:
-            child_history = list(self._continuable_histories[child_sid])
+        if mode == "continuable":
+            child_history = self._lookup_continuable_history(
+                child_sid, tenant_id=tenant_id
+            )
 
         sub_llm = (
             self.llm.for_tier(prof.model_tier)
@@ -381,7 +466,15 @@ class SubagentManager:
             )
 
         if mode == "continuable":
-            self._continuable_histories[child_sid] = list(result.messages)
+            self._store_continuable_history(
+                tenant_id=tenant_id,
+                parent_session_id=parent_sid,
+                child_session_id=child_sid,
+                messages=result.messages,
+            )
+
+        if parent_usage_cb is not None and result.usage is not None:
+            parent_usage_cb(result.usage)
 
         complete_evt = getattr(EventType, "SUBAGENT_COMPLETE", None)
         if complete_evt is not None:
@@ -414,13 +507,59 @@ class SubagentManager:
         }
         return json.dumps(response_payload, ensure_ascii=False)
 
-    def register_tools(self, registry: ToolRegistry) -> None:
-        """Mount the `delegate_subagent` tool into a `ToolRegistry`."""
+    def _build_delegate_tool_spec(self) -> ToolSpec:
         profile_names = sorted(self.profiles.keys())
         profile_summary = "; ".join(
             f"{name} ({self.profiles[name].description})" for name in profile_names
         )
+        return ToolSpec(
+            name="delegate_subagent",
+            description=(
+                "Delegate a focused subtask to an isolated specialized subagent with "
+                f"least-privilege tool scope. Available profiles: {profile_summary}."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "task": {
+                        "type": "string",
+                        "description": "Clear, self-contained instruction for the subagent.",
+                    },
+                    "profile": {
+                        "type": "string",
+                        "enum": profile_names,
+                        "description": f"Subagent profile ({', '.join(profile_names)}).",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["one_shot", "continuable"],
+                        "description": (
+                            "'one_shot' runs an isolated task; 'continuable' preserves "
+                            "child history under subagent_session_id for follow-up calls."
+                        ),
+                    },
+                    "subagent_session_id": {
+                        "type": "string",
+                        "description": "Optional child session ID to resume in 'continuable' mode.",
+                    },
+                },
+                "required": ["task"],
+            },
+            risk_level=RiskLevel.LOW,
+            timeout_seconds=120.0,
+        )
 
+    def _refresh_delegate_tool_specs(self) -> None:
+        if not self._registered_tool_registries:
+            return
+        updated_spec = self._build_delegate_tool_spec()
+        for registry in list(self._registered_tool_registries):
+            reg = registry.get("delegate_subagent")
+            if reg is not None:
+                registry.register(updated_spec, reg.handler)
+
+    def register_tools(self, registry: ToolRegistry) -> None:
+        """Mount the `delegate_subagent` tool into a `ToolRegistry`."""
         async def _delegate_handler(
             task: str,
             profile: str = "researcher",
@@ -434,42 +573,6 @@ class SubagentManager:
                 subagent_session_id=subagent_session_id,
             )
 
-        registry.register(
-            ToolSpec(
-                name="delegate_subagent",
-                description=(
-                    "Delegate a focused subtask to an isolated specialized subagent with "
-                    f"least-privilege tool scope. Available profiles: {profile_summary}."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "task": {
-                            "type": "string",
-                            "description": "Clear, self-contained instruction for the subagent.",
-                        },
-                        "profile": {
-                            "type": "string",
-                            "enum": profile_names,
-                            "description": f"Subagent profile ({', '.join(profile_names)}).",
-                        },
-                        "mode": {
-                            "type": "string",
-                            "enum": ["one_shot", "continuable"],
-                            "description": (
-                                "'one_shot' runs an isolated task; 'continuable' preserves "
-                                "child history under subagent_session_id for follow-up calls."
-                            ),
-                        },
-                        "subagent_session_id": {
-                            "type": "string",
-                            "description": "Optional child session ID to resume in 'continuable' mode.",
-                        },
-                    },
-                    "required": ["task"],
-                },
-                risk_level=RiskLevel.LOW,
-                timeout_seconds=120.0,
-            ),
-            _delegate_handler,
-        )
+        if registry not in self._registered_tool_registries:
+            self._registered_tool_registries.append(registry)
+        registry.register(self._build_delegate_tool_spec(), _delegate_handler)

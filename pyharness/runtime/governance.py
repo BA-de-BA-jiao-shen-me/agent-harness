@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pyharness.runtime.schemas import Message, TokenUsage, ToolCall
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from pyharness.infra.coordination import CoordinationBackend
@@ -101,6 +104,7 @@ class ApprovalBroker:
         enforce_four_eyes: bool = False,
     ) -> None:
         self._pending: dict[str, PendingApproval] = {}
+        self._registered_in_coord: set[str] = set()
         self._coordination = coordination
         self.enforce_four_eyes = enforce_four_eyes
 
@@ -164,34 +168,103 @@ class ApprovalBroker:
         self._pending[approval_id] = req
         return req
 
+    async def register_pending(
+        self,
+        req: PendingApproval,
+        timeout_seconds: float = 120.0,
+    ) -> None:
+        """Register `req` in distributed coordination BEFORE emitting APPROVAL_REQUIRED."""
+        if (
+            self._coordination is not None
+            and req.approval_id not in self._registered_in_coord
+        ):
+            await self._coordination.register_pending_approval(
+                req.approval_id,
+                req.to_dict(),
+                ttl_seconds=max(30, int(timeout_seconds) + 30),
+            )
+            self._registered_in_coord.add(req.approval_id)
+
+    async def acreate_request(
+        self,
+        session_id: str,
+        turn_id: str,
+        tool_call: ToolCall,
+        reason: str,
+        *,
+        requester_id: str = "anonymous",
+        tenant_id: str = "default",
+        required_roles: list[str] | None = None,
+        policy_rule_id: str | None = None,
+        timeout_seconds: float = 120.0,
+    ) -> PendingApproval:
+        """Create a pending approval and register it in coordination before returning."""
+        req = self.create_request(
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_call=tool_call,
+            reason=reason,
+            requester_id=requester_id,
+            tenant_id=tenant_id,
+            required_roles=required_roles,
+            policy_rule_id=policy_rule_id,
+        )
+        try:
+            await self.register_pending(req, timeout_seconds=timeout_seconds)
+        except BaseException:
+            self._pending.pop(req.approval_id, None)
+            self._registered_in_coord.discard(req.approval_id)
+            if not req.future.done():
+                req.future.cancel()
+            raise
+        return req
+
+    async def cancel_pending(self, approval_id: str) -> None:
+        """Idempotently clean up a pending approval locally and in distributed coordination."""
+        req = self._pending.pop(approval_id, None)
+        was_registered = approval_id in self._registered_in_coord
+        self._registered_in_coord.discard(approval_id)
+        if req is not None and not req.future.done():
+            req.future.cancel()
+        if self._coordination is not None and (was_registered or req is not None):
+            try:
+                await self._coordination.remove_pending_approval(approval_id)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to remove pending approval '%s' from coordination: %s",
+                    approval_id,
+                    exc,
+                )
+
     async def wait_for_decision(
         self,
         req: PendingApproval,
         cancellation: CancellationToken,
         timeout_seconds: float = 120.0,
     ) -> ApprovalDecision:
-        if self._coordination is not None:
-            await self._coordination.register_pending_approval(
-                req.approval_id,
-                req.to_dict(),
-                ttl_seconds=max(30, int(timeout_seconds) + 30),
-            )
-
-        cancel_task = asyncio.create_task(cancellation.wait())
+        cancel_task: asyncio.Task[None] | None = None
         dist_task: asyncio.Task[dict[str, Any] | None] | None = None
-        wait_set: set[asyncio.Future[Any]] = {req.future, cancel_task}
-
-        if self._coordination is not None:
-            dist_task = asyncio.create_task(
-                self._coordination.wait_for_approval(
-                    approval_id=req.approval_id,
-                    timeout_seconds=timeout_seconds,
-                    cancellation_wait=cancellation.wait,
-                )
-            )
-            wait_set.add(dist_task)
-
         try:
+            await self.register_pending(req, timeout_seconds=timeout_seconds)
+
+            if cancellation.is_cancelled:
+                raise TurnCancelledError(cancellation.reason or "cancelled_during_approval")
+            if req.future.done():
+                return req.future.result()
+
+            cancel_task = asyncio.create_task(cancellation.wait())
+            wait_set: set[asyncio.Future[Any]] = {req.future, cancel_task}
+
+            if self._coordination is not None:
+                dist_task = asyncio.create_task(
+                    self._coordination.wait_for_approval(
+                        approval_id=req.approval_id,
+                        timeout_seconds=timeout_seconds,
+                        cancellation_wait=cancellation.wait,
+                    )
+                )
+                wait_set.add(dist_task)
+
             done, _ = await asyncio.wait(
                 wait_set,
                 timeout=timeout_seconds,
@@ -218,10 +291,17 @@ class ApprovalBroker:
                 note=f"Approval timed out after {timeout_seconds}s (fail-closed).",
             )
         finally:
-            cancel_task.cancel()
+            to_await: list[asyncio.Task[Any]] = []
+            if cancel_task is not None:
+                cancel_task.cancel()
+                to_await.append(cancel_task)
             if dist_task is not None:
                 dist_task.cancel()
+                to_await.append(dist_task)
+            if to_await:
+                await asyncio.gather(*to_await, return_exceptions=True)
             self._pending.pop(req.approval_id, None)
+            self._registered_in_coord.discard(req.approval_id)
             if self._coordination is not None:
                 await self._coordination.remove_pending_approval(req.approval_id)
 
@@ -407,9 +487,15 @@ class ContextCompressor:
             return None
 
         split_at = len(body) - self.keep_recent_messages
-        # Avoid splitting right between an assistant tool_call and its following tool results
-        while split_at > 0 and body[split_at].role == "tool":
+        # Avoid splitting right between an assistant tool_call and its following tool results,
+        # or starting the preserved tail on an orphan assistant message without its preceding user turn.
+        while split_at > 0 and body[split_at].role in {"tool", "assistant"}:
             split_at -= 1
+        if split_at <= 0:
+            candidate = len(body) - self.keep_recent_messages
+            while candidate < len(body) and body[candidate].role != "user":
+                candidate += 1
+            split_at = candidate if 0 < candidate < len(body) else 0
         if split_at <= 0:
             return None
 
@@ -455,8 +541,12 @@ class ContextCompressor:
         self,
         messages: list[Message],
         summary_llm: BaseLLMClient | None = None,
+        cancellation: CancellationToken | None = None,
+        timeout_seconds: float = 20.0,
     ) -> tuple[list[Message], dict[str, int]]:
-        """LLM-assisted structured entity-preserving summary with deterministic fallback."""
+        """LLM-assisted structured entity-preserving summary with timeout, cancellation & deterministic fallback."""
+        if cancellation is not None:
+            cancellation.raise_if_cancelled()
         if summary_llm is None:
             return self.compress(messages)
 
@@ -480,8 +570,48 @@ class ContextCompressor:
             + ("\n既往摘要：\n" + "\n".join(prior_summary_lines) if prior_summary_lines else "")
             + f"\n新增历史：\n{transcript}"
         )
+        llm_task = asyncio.create_task(
+            summary_llm.complete([Message(role="user", content=prompt)])
+        )
+        cancel_task = (
+            asyncio.create_task(cancellation.wait())
+            if cancellation is not None
+            else None
+        )
         try:
-            resp = await summary_llm.complete([Message(role="user", content=prompt)])
+            wait_set: set[asyncio.Task[Any]] = {llm_task}
+            if cancel_task is not None:
+                wait_set.add(cancel_task)
+            eff_timeout = timeout_seconds if (timeout_seconds is not None and timeout_seconds > 0) else None
+            done, _ = await asyncio.wait(
+                wait_set,
+                timeout=eff_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task is not None and (
+                cancel_task in done
+                or (cancellation is not None and cancellation.is_cancelled)
+            ):
+                llm_task.cancel()
+                cancel_task.cancel()
+                await asyncio.gather(llm_task, cancel_task, return_exceptions=True)
+                reason = cancellation.reason if cancellation is not None else ""
+                raise TurnCancelledError(reason or "cancelled_during_compression")
+            if llm_task in done:
+                if cancel_task is not None:
+                    cancel_task.cancel()
+                    await asyncio.gather(cancel_task, return_exceptions=True)
+                resp = llm_task.result()
+            else:
+                llm_task.cancel()
+                to_gather: list[asyncio.Task[Any]] = [llm_task]
+                if cancel_task is not None:
+                    cancel_task.cancel()
+                    to_gather.append(cancel_task)
+                await asyncio.gather(*to_gather, return_exceptions=True)
+                raise asyncio.TimeoutError(
+                    f"ContextCompressor summary_llm timed out after {timeout_seconds}s"
+                )
             if resp.content.strip():
                 summary_msg = Message(
                     role="system",
@@ -494,6 +624,26 @@ class ContextCompressor:
                     "tokens_after": tokens_after,
                     "messages_folded": len(to_fold),
                 }
-        except Exception:
-            pass
+        except TurnCancelledError:
+            raise
+        except asyncio.CancelledError:
+            if not llm_task.done():
+                llm_task.cancel()
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+            to_gather = [llm_task] + ([cancel_task] if cancel_task is not None else [])
+            await asyncio.gather(*to_gather, return_exceptions=True)
+            raise
+        except Exception as exc:
+            if not llm_task.done():
+                llm_task.cancel()
+            if cancel_task is not None and not cancel_task.done():
+                cancel_task.cancel()
+            to_gather = [llm_task] + ([cancel_task] if cancel_task is not None else [])
+            await asyncio.gather(*to_gather, return_exceptions=True)
+            logger.warning(
+                "ContextCompressor summary_llm failed (%s: %s); falling back to deterministic compression.",
+                type(exc).__name__,
+                exc,
+            )
         return self.compress(messages)

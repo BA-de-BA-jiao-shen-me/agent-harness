@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -16,6 +17,8 @@ from pydantic import BaseModel, Field
 
 from pyharness.runtime.schemas import EventType
 from pyharness.security.auth import Principal, use_principal
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -174,6 +177,7 @@ class ScheduledTaskRun(BaseModel):
 
     run_id: str = Field(default_factory=lambda: f"run_{uuid.uuid4().hex[:10]}")
     task_id: str
+    tenant_id: str = "default"
     session_id: str
     turn_id: str
     status: str
@@ -205,6 +209,7 @@ class ScheduledTaskManager:
         system_prompt: str = "You are PyHarness autonomous scheduled worker.",
         *,
         max_run_history: int = 200,
+        max_db_run_retention: int = 500,
         db_path: str | Path | None = None,
     ) -> None:
         self.engine = engine
@@ -213,11 +218,13 @@ class ScheduledTaskManager:
         self.tick_interval_seconds = float(tick_interval_seconds)
         self.system_prompt = system_prompt
         self._max_run_history = max(1, int(max_run_history))
+        self._max_db_run_retention = max(1, int(max_db_run_retention))
 
         self._tasks: dict[str, ScheduledTaskSpec] = {}
         self._runs: deque[ScheduledTaskRun] = deque(maxlen=self._max_run_history)
         self._bg_task: asyncio.Task[None] | None = None
         self._running_tasks: set[str] = set()
+        self._task_locks: dict[str, asyncio.Lock] = {}
         self._active_run_tasks: set[asyncio.Task[Any]] = set()
         self._last_cron_minute: dict[str, tuple[int, int, int, int, int]] = {}
 
@@ -270,6 +277,7 @@ class ScheduledTaskManager:
                 CREATE TABLE IF NOT EXISTS harness_scheduled_runs (
                     run_id TEXT PRIMARY KEY,
                     task_id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL DEFAULT 'default',
                     session_id TEXT NOT NULL,
                     turn_id TEXT NOT NULL,
                     status TEXT NOT NULL,
@@ -281,6 +289,29 @@ class ScheduledTaskManager:
                 )
                 """
             )
+            run_cols = {
+                row["name"]
+                for row in self._conn.execute(
+                    "PRAGMA table_info(harness_scheduled_runs)"
+                ).fetchall()
+            }
+            if "tenant_id" not in run_cols:
+                self._conn.execute(
+                    "ALTER TABLE harness_scheduled_runs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'"
+                )
+                self._conn.execute(
+                    """
+                    UPDATE harness_scheduled_runs
+                    SET tenant_id = COALESCE(
+                        (
+                            SELECT tenant_id
+                            FROM harness_scheduled_tasks
+                            WHERE harness_scheduled_tasks.task_id = harness_scheduled_runs.task_id
+                        ),
+                        'default'
+                    )
+                    """
+                )
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_sched_runs_finished
@@ -291,6 +322,12 @@ class ScheduledTaskManager:
                 """
                 CREATE INDEX IF NOT EXISTS idx_sched_runs_task
                 ON harness_scheduled_runs (task_id, finished_at_ms DESC)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sched_runs_tenant
+                ON harness_scheduled_runs (tenant_id, finished_at_ms DESC)
                 """
             )
             self._conn.commit()
@@ -347,7 +384,7 @@ class ScheduledTaskManager:
 
             run_rows = self._conn.execute(
                 """
-                SELECT run_id, task_id, session_id, turn_id, status,
+                SELECT run_id, task_id, tenant_id, session_id, turn_id, status,
                        final_answer_preview, artifact_id, started_at_ms, finished_at_ms, error
                 FROM harness_scheduled_runs
                 ORDER BY finished_at_ms DESC, started_at_ms DESC, rowid DESC
@@ -360,6 +397,7 @@ class ScheduledTaskManager:
                     ScheduledTaskRun(
                         run_id=str(row["run_id"]),
                         task_id=str(row["task_id"]),
+                        tenant_id=str(row["tenant_id"] or "default"),
                         session_id=str(row["session_id"]),
                         turn_id=str(row["turn_id"]),
                         status=str(row["status"]),
@@ -422,8 +460,8 @@ class ScheduledTaskManager:
         with self._db_lock:
             if self._conn is None:
                 return
-            self._upsert_task_locked(self._conn, spec)
-            self._conn.commit()
+            with self._conn:
+                self._upsert_task_locked(self._conn, spec)
 
     def _delete_task_sync(self, task_id: str) -> None:
         if self._conn is None:
@@ -431,11 +469,15 @@ class ScheduledTaskManager:
         with self._db_lock:
             if self._conn is None:
                 return
-            self._conn.execute(
-                "DELETE FROM harness_scheduled_tasks WHERE task_id = ?",
-                (task_id,),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM harness_scheduled_runs WHERE task_id = ?",
+                    (task_id,),
+                )
+                self._conn.execute(
+                    "DELETE FROM harness_scheduled_tasks WHERE task_id = ?",
+                    (task_id,),
+                )
 
     def _persist_run_and_task_sync(
         self,
@@ -447,39 +489,48 @@ class ScheduledTaskManager:
         with self._db_lock:
             if self._conn is None:
                 return
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO harness_scheduled_runs (
-                    run_id, task_id, session_id, turn_id, status,
-                    final_answer_preview, artifact_id, started_at_ms, finished_at_ms, error
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    run.run_id,
-                    run.task_id,
-                    run.session_id,
-                    run.turn_id,
-                    run.status,
-                    run.final_answer_preview,
-                    run.artifact_id,
-                    run.started_at_ms,
-                    run.finished_at_ms,
-                    run.error,
-                ),
-            )
-            if spec is not None:
-                self._upsert_task_locked(self._conn, spec)
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO harness_scheduled_runs (
+                        run_id, task_id, tenant_id, session_id, turn_id, status,
+                        final_answer_preview, artifact_id, started_at_ms, finished_at_ms, error
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run.run_id,
+                        run.task_id,
+                        run.tenant_id,
+                        run.session_id,
+                        run.turn_id,
+                        run.status,
+                        run.final_answer_preview,
+                        run.artifact_id,
+                        run.started_at_ms,
+                        run.finished_at_ms,
+                        run.error,
+                    ),
+                )
+                if spec is not None:
+                    self._upsert_task_locked(self._conn, spec)
+                self._conn.execute(
+                    """
+                    DELETE FROM harness_scheduled_runs
+                    WHERE run_id NOT IN (
+                        SELECT run_id
+                        FROM harness_scheduled_runs
+                        ORDER BY finished_at_ms DESC, started_at_ms DESC, rowid DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (self._max_db_run_retention,),
+                )
 
     @property
     def is_running(self) -> bool:
         return self._bg_task is not None and not self._bg_task.done()
 
-    def register_task(self, spec: ScheduledTaskSpec) -> ScheduledTaskSpec:
-        """
-        Register a scheduled (or manual-only) task specification.
-        Validates `interval_seconds > 0` and 5-field `cron_expr` syntax when provided.
-        """
+    def _validate_and_store_task(self, spec: ScheduledTaskSpec) -> ScheduledTaskSpec:
         if spec.interval_seconds is not None and spec.interval_seconds <= 0:
             raise ValueError("interval_seconds must be positive when specified.")
         if spec.cron_expr is not None:
@@ -489,10 +540,24 @@ class ScheduledTaskManager:
                 spec.cron_expr = cleaned
             else:
                 spec.cron_expr = None
-
         self._tasks[spec.task_id] = spec
+        return spec
+
+    def register_task(self, spec: ScheduledTaskSpec) -> ScheduledTaskSpec:
+        """
+        Register a scheduled (or manual-only) task specification.
+        Validates `interval_seconds > 0` and 5-field `cron_expr` syntax when provided.
+        """
+        self._validate_and_store_task(spec)
         if self._conn is not None:
             self._persist_task_sync(spec)
+        return spec
+
+    async def aregister_task(self, spec: ScheduledTaskSpec) -> ScheduledTaskSpec:
+        """Async variant of `register_task` offloading SQLite persistence to a worker thread."""
+        self._validate_and_store_task(spec)
+        if self._conn is not None:
+            await asyncio.to_thread(self._persist_task_sync, spec)
         return spec
 
     def get_task(self, task_id: str) -> ScheduledTaskSpec | None:
@@ -508,10 +573,16 @@ class ScheduledTaskManager:
         self,
         task_id: str | None = None,
         limit: int = 20,
+        tenant_id: str | None = None,
     ) -> list[ScheduledTaskRun]:
         if limit <= 0:
             return []
-        runs = [r for r in self._runs if task_id is None or r.task_id == task_id]
+        runs = [
+            r
+            for r in self._runs
+            if (task_id is None or r.task_id == task_id)
+            and (tenant_id is None or r.tenant_id == tenant_id)
+        ]
         return runs[-limit:]
 
     def pause_task(self, task_id: str) -> bool:
@@ -523,6 +594,15 @@ class ScheduledTaskManager:
             self._persist_task_sync(spec)
         return True
 
+    async def apause_task(self, task_id: str) -> bool:
+        spec = self._tasks.get(task_id)
+        if spec is None:
+            return False
+        spec.enabled = False
+        if self._conn is not None:
+            await asyncio.to_thread(self._persist_task_sync, spec)
+        return True
+
     def resume_task(self, task_id: str) -> bool:
         spec = self._tasks.get(task_id)
         if spec is None:
@@ -532,11 +612,38 @@ class ScheduledTaskManager:
             self._persist_task_sync(spec)
         return True
 
-    def delete_task(self, task_id: str) -> bool:
+    async def aresume_task(self, task_id: str) -> bool:
+        spec = self._tasks.get(task_id)
+        if spec is None:
+            return False
+        spec.enabled = True
+        if self._conn is not None:
+            await asyncio.to_thread(self._persist_task_sync, spec)
+        return True
+
+    def _delete_task_in_memory(self, task_id: str) -> bool:
         self._last_cron_minute.pop(task_id, None)
+        lock = self._task_locks.get(task_id)
+        if lock is not None and not lock.locked():
+            self._task_locks.pop(task_id, None)
         removed = self._tasks.pop(task_id, None) is not None
+        if removed:
+            self._runs = deque(
+                (r for r in self._runs if r.task_id != task_id),
+                maxlen=self._max_run_history,
+            )
+        return removed
+
+    def delete_task(self, task_id: str) -> bool:
+        removed = self._delete_task_in_memory(task_id)
         if removed and self._conn is not None:
             self._delete_task_sync(task_id)
+        return removed
+
+    async def adelete_task(self, task_id: str) -> bool:
+        removed = self._delete_task_in_memory(task_id)
+        if removed and self._conn is not None:
+            await asyncio.to_thread(self._delete_task_sync, task_id)
         return removed
 
     async def _save_artifact(
@@ -621,122 +728,137 @@ class ScheduledTaskManager:
             return str(res["id"])
         return None
 
+    def _get_task_lock(self, task_id: str) -> asyncio.Lock:
+        lock = self._task_locks.get(task_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._task_locks[task_id] = lock
+        return lock
+
     async def run_now(self, task_id: str) -> ScheduledTaskRun:
-        """Execute a registered task immediately and record its run result & audit event."""
-        spec = self._tasks.get(task_id)
-        if spec is None:
+        """Execute a registered task immediately (serialized per task_id) and record its run & audit event."""
+        if task_id not in self._tasks:
             raise KeyError(f"Scheduled task '{task_id}' not found.")
 
-        run_id = f"run_{uuid.uuid4().hex[:10]}"
-        run_session_id = f"{spec.session_prefix}_{spec.task_id}_{run_id}"
-        started_at_ms = int(time.time() * 1000)
+        lock = self._get_task_lock(task_id)
+        async with lock:
+            spec = self._tasks.get(task_id)
+            if spec is None:
+                raise KeyError(f"Scheduled task '{task_id}' not found.")
 
-        principal = Principal(
-            user_id=spec.user_id,
-            tenant_id=spec.tenant_id,
-            roles=frozenset(spec.roles),
-            auth_method="scheduler",
-        )
+            run_id = f"run_{uuid.uuid4().hex[:10]}"
+            run_session_id = f"{spec.session_prefix}_{spec.task_id}_{run_id}"
+            started_at_ms = int(time.time() * 1000)
 
-        self._running_tasks.add(task_id)
-        steps = 0
-        try:
-            with use_principal(principal):
-                try:
-                    result = await self.engine.run_turn(
-                        session_id=run_session_id,
-                        user_input=spec.prompt,
-                        system_prompt=self.system_prompt,
-                    )
-                    finished_at_ms = int(time.time() * 1000)
-                    turn_id = str(
-                        getattr(result, "turn_id", "") or f"turn_{uuid.uuid4().hex[:10]}"
-                    )
-                    raw_status = getattr(result, "status", "completed")
-                    status_str = (
-                        raw_status.value
-                        if hasattr(raw_status, "value")
-                        else str(raw_status)
-                    )
-                    final_answer = str(getattr(result, "final_answer", "") or "")
-                    steps = int(getattr(result, "steps_executed", 0) or 0)
-                    error_msg = getattr(result, "error_message", None)
+            principal = Principal(
+                user_id=spec.user_id,
+                tenant_id=spec.tenant_id,
+                roles=frozenset(spec.roles),
+                auth_method="scheduler",
+            )
 
-                    artifact_id: str | None = None
-                    if self.artifact_store is not None and final_answer:
-                        artifact_id = await self._save_artifact(
+            self._running_tasks.add(task_id)
+            steps = 0
+            try:
+                with use_principal(principal):
+                    try:
+                        result = await self.engine.run_turn(
+                            session_id=run_session_id,
+                            user_input=spec.prompt,
+                            system_prompt=self.system_prompt,
+                        )
+                        finished_at_ms = int(time.time() * 1000)
+                        turn_id = str(
+                            getattr(result, "turn_id", "") or f"turn_{uuid.uuid4().hex[:10]}"
+                        )
+                        raw_status = getattr(result, "status", "completed")
+                        status_str = (
+                            raw_status.value
+                            if hasattr(raw_status, "value")
+                            else str(raw_status)
+                        )
+                        final_answer = str(getattr(result, "final_answer", "") or "")
+                        steps = int(getattr(result, "steps_executed", 0) or 0)
+                        error_msg = getattr(result, "error_message", None)
+
+                        artifact_id: str | None = None
+                        if self.artifact_store is not None and final_answer:
+                            artifact_id = await self._save_artifact(
+                                session_id=run_session_id,
+                                turn_id=turn_id,
+                                tool_name=f"scheduled_task:{spec.name}",
+                                content=final_answer,
+                                tenant_id=spec.tenant_id,
+                                metadata={
+                                    "task_id": spec.task_id,
+                                    "task_name": spec.name,
+                                    "run_id": run_id,
+                                },
+                            )
+
+                        run = ScheduledTaskRun(
+                            run_id=run_id,
+                            task_id=spec.task_id,
+                            tenant_id=spec.tenant_id,
                             session_id=run_session_id,
                             turn_id=turn_id,
-                            tool_name=f"scheduled_task:{spec.name}",
-                            content=final_answer,
+                            status=status_str,
+                            final_answer_preview=final_answer[:300],
+                            artifact_id=artifact_id,
+                            started_at_ms=started_at_ms,
+                            finished_at_ms=finished_at_ms,
+                            error=error_msg,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        finished_at_ms = int(time.time() * 1000)
+                        turn_id = f"turn_{uuid.uuid4().hex[:10]}"
+                        run = ScheduledTaskRun(
+                            run_id=run_id,
+                            task_id=spec.task_id,
                             tenant_id=spec.tenant_id,
-                            metadata={
-                                "task_id": spec.task_id,
-                                "task_name": spec.name,
-                                "run_id": run_id,
-                            },
+                            session_id=run_session_id,
+                            turn_id=turn_id,
+                            status="failed",
+                            final_answer_preview="",
+                            artifact_id=None,
+                            started_at_ms=started_at_ms,
+                            finished_at_ms=finished_at_ms,
+                            error=str(exc),
                         )
 
-                    run = ScheduledTaskRun(
-                        run_id=run_id,
-                        task_id=spec.task_id,
-                        session_id=run_session_id,
-                        turn_id=turn_id,
-                        status=status_str,
-                        final_answer_preview=final_answer[:300],
-                        artifact_id=artifact_id,
-                        started_at_ms=started_at_ms,
-                        finished_at_ms=finished_at_ms,
-                        error=error_msg,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    finished_at_ms = int(time.time() * 1000)
-                    turn_id = f"turn_{uuid.uuid4().hex[:10]}"
-                    run = ScheduledTaskRun(
-                        run_id=run_id,
-                        task_id=spec.task_id,
-                        session_id=run_session_id,
-                        turn_id=turn_id,
-                        status="failed",
-                        final_answer_preview="",
-                        artifact_id=None,
-                        started_at_ms=started_at_ms,
-                        finished_at_ms=finished_at_ms,
-                        error=str(exc),
-                    )
+                    if self.journal is not None:
+                        await self.journal.emit(
+                            run.session_id,
+                            run.turn_id,
+                            EventType.SCHEDULED_TASK_RUN,
+                            {
+                                "task_id": spec.task_id,
+                                "tenant_id": spec.tenant_id,
+                                "name": spec.name,
+                                "run_id": run.run_id,
+                                "status": run.status,
+                                "artifact_id": run.artifact_id,
+                                "steps": steps,
+                            },
+                        )
+            finally:
+                self._running_tasks.discard(task_id)
 
-                if self.journal is not None:
-                    await self.journal.emit(
-                        run.session_id,
-                        run.turn_id,
-                        EventType.SCHEDULED_TASK_RUN,
-                        {
-                            "task_id": spec.task_id,
-                            "name": spec.name,
-                            "run_id": run.run_id,
-                            "status": run.status,
-                            "artifact_id": run.artifact_id,
-                            "steps": steps,
-                        },
-                    )
-        finally:
-            self._running_tasks.discard(task_id)
-
-        spec.last_run_at_ms = run.finished_at_ms
-        spec.run_count += 1
-        spec.last_status = run.status
-        spec.last_artifact_id = run.artifact_id
-        self._runs.append(run)
-        if self._conn is not None:
-            still_registered = spec.task_id in self._tasks
-            await asyncio.to_thread(
-                self._persist_run_and_task_sync,
-                run,
-                spec if still_registered else None,
-            )
-        return run
+            spec.last_run_at_ms = run.finished_at_ms
+            spec.run_count += 1
+            spec.last_status = run.status
+            spec.last_artifact_id = run.artifact_id
+            self._runs.append(run)
+            if self._conn is not None:
+                still_registered = spec.task_id in self._tasks
+                await asyncio.to_thread(
+                    self._persist_run_and_task_sync,
+                    run,
+                    spec if still_registered else None,
+                )
+            return run
 
     def _is_due(
         self,
@@ -744,7 +866,8 @@ class ScheduledTaskManager:
         now_dt: datetime,
         now_ms: int,
     ) -> bool:
-        if not spec.enabled or spec.task_id in self._running_tasks:
+        lock = self._task_locks.get(spec.task_id)
+        if not spec.enabled or spec.task_id in self._running_tasks or (lock is not None and lock.locked()):
             return False
 
         if spec.interval_seconds is not None:
@@ -777,9 +900,18 @@ class ScheduledTaskManager:
         try:
             await self.run_now(task_id)
         except (KeyError, asyncio.CancelledError):
-            pass
+            return
+        except Exception as exc:
+            logger.warning(
+                "Scheduled task '%s' encountered an unhandled error: %s",
+                task_id,
+                exc,
+                exc_info=True,
+            )
         finally:
-            self._running_tasks.discard(task_id)
+            lock = self._task_locks.get(task_id)
+            if lock is None or not lock.locked():
+                self._running_tasks.discard(task_id)
 
     async def _tick_once(self) -> None:
         now_dt = datetime.now()
@@ -797,7 +929,16 @@ class ScheduledTaskManager:
     async def _tick_loop(self) -> None:
         try:
             while True:
-                await self._tick_once()
+                try:
+                    await self._tick_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "ScheduledTaskManager tick loop caught unexpected error (continuing): %s",
+                        exc,
+                        exc_info=True,
+                    )
                 await asyncio.sleep(self.tick_interval_seconds)
         except asyncio.CancelledError:
             return

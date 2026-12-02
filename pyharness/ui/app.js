@@ -1,8 +1,9 @@
 /* ============================================================================
- * PyHarness Enterprise v0.5.0 — Embedded Dual-Workbench SPA (Zero-Node / Zero-CDN)
+ * PyHarness Enterprise v0.6.0 — Embedded Dual-Workbench SPA (Zero-Node / Zero-CDN)
  * ============================================================================ */
 
 const TOKEN_STORAGE_KEY = 'pyharness_token';
+const MAX_SEEN_EVENT_IDS = 2000;
 
 const PRESET_SCENARIOS = [
   {
@@ -10,7 +11,7 @@ const PRESET_SCENARIOS = [
     badge: 'Hybrid RAG',
     title: 'RAG 规程检索',
     desc: '混合检索 + 精排，带引用溯源核查安全规程与阈值',
-    prompt: 'SF6 高压断路器紧急闭锁阈值是多少 MPa？请给出处置规程与引用依据。',
+    prompt: 'SF6 高压断路器闭锁压力阈值是多少 MPa？请给出巡检处置规程与引用依据。',
   },
   {
     icon: '📊',
@@ -122,12 +123,17 @@ const state = {
 
   messages: [],
   events: [],
+  seenEventIds: new Set(),
   lastSeq: 0,
   isRunning: false,
   streamAbort: null,
   drawerOpen: window.innerWidth >= 1180,
   lastTurnUsage: null,
   auditVerification: null,
+
+  uiManifest: null,
+  pluginTabs: [],
+  pluginTabData: {},
 
   questionDrafts: {},
   approvalNotes: {},
@@ -175,6 +181,9 @@ const state = {
 let chatRenderScheduled = false;
 let waterfallRenderScheduled = false;
 let sessionSearchTimer = null;
+let sessionLoadSeq = 0;
+let adminLoadSeq = 0;
+let waterfallEventCounter = 0;
 
 /* ============================================================================
  * XSS-Safe Escaping & Built-in Markdown Renderer
@@ -194,14 +203,17 @@ function renderInlineMarkdown(escapedLine) {
   let text = escapedLine.replace(/`([^`\n]+)`/g, (_m, code) => {
     const idx = inlineCodeTokens.length;
     inlineCodeTokens.push(`<code class="md-inline-code">${code}</code>`);
-    return `\u0000ICODE_${idx}\u0000`;
+    return `\u0000ICODE${idx}\u0000`;
   });
 
   // Safe HTTP(S) links only — blocks javascript: / data: / vbscript:
-  text = text.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
-  );
+  // Tokenize generated <a> tags BEFORE emphasis regexes so URLs with __init__.py, *, or ~~ stay intact.
+  const linkTokens = [];
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, label, url) => {
+    const idx = linkTokens.length;
+    linkTokens.push(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return `\u0000ILINK${idx}\u0000`;
+  });
 
   // Bold + Italic, Bold, Italic, Strikethrough
   text = text.replace(/\*\*\*([^*\n]+?)\*\*\*/g, '<strong><em>$1</em></strong>');
@@ -210,7 +222,8 @@ function renderInlineMarkdown(escapedLine) {
   text = text.replace(/(^|[^\w*])\*([^*\n]+?)\*(?!\*)/g, '$1<em>$2</em>');
   text = text.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
 
-  return text.replace(/\u0000ICODE_(\d+)\u0000/g, (_m, idx) => inlineCodeTokens[Number(idx)] || '');
+  text = text.replace(/\u0000ILINK(\d+)\u0000/g, (_m, idx) => linkTokens[Number(idx)] || '');
+  return text.replace(/\u0000ICODE(\d+)\u0000/g, (_m, idx) => inlineCodeTokens[Number(idx)] || '');
 }
 
 function parseTableRow(line) {
@@ -546,12 +559,121 @@ function formatBytes(bytes) {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function formatCharCount(chars) {
+  const n = Number(chars);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n < 1000) return `${n} 字符`;
+  if (n < 1000000) return `${(n / 1000).toFixed(1)}K 字符`;
+  return `${(n / 1000000).toFixed(2)}M 字符`;
+}
+
+function syncVersionBadge(version) {
+  if (!version) return;
+  const verEl = document.getElementById('header-version-badge');
+  if (!verEl) return;
+  const text = String(version).trim();
+  if (!text) return;
+  verEl.textContent = text.startsWith('v') ? text : `v${text}`;
+}
+
+function rememberEventId(eventId) {
+  if (!eventId) return;
+  const key = String(eventId);
+  state.seenEventIds.add(key);
+  while (state.seenEventIds.size > MAX_SEEN_EVENT_IDS) {
+    const oldest = state.seenEventIds.values().next().value;
+    if (oldest === undefined) break;
+    state.seenEventIds.delete(oldest);
+  }
+}
+
 function prettyJson(obj) {
   try {
     return JSON.stringify(obj ?? {}, null, 2);
   } catch {
     return String(obj ?? '');
   }
+}
+
+/* ============================================================================
+ * Lightweight Frontend Plugin CardRendererRegistry
+ * ============================================================================ */
+
+function defaultPluginEventCardRenderer(evt, context = {}) {
+  const pluginName = String(evt?.plugin || evt?.plugin_name || evt?.source || 'plugin');
+  const eventName = String(evt?.event || evt?.event_name || evt?.kind || evt?.type || 'plugin_event');
+  const status = String(evt?.status || evt?.severity || 'info').toLowerCase();
+  const badgeCls =
+    status === 'error' || status === 'failed' || status === 'critical'
+      ? 'badge-rose'
+      : status === 'warning' || status === 'warn'
+        ? 'badge-amber'
+        : status === 'ok' || status === 'success' || status === 'delivered'
+          ? 'badge-emerald'
+          : 'badge-cyan';
+  const summaryText = String(evt?.message || evt?.summary || evt?.title || '');
+  const payloadObj = evt?.data !== undefined ? evt.data : evt;
+  const detailKey = `plugin:${context.msgId || 'msg'}:${context.idx ?? 0}`;
+
+  return (
+    `<div class="plugin-event-card">` +
+      `<div class="plugin-event-header">` +
+        `<div class="plugin-event-title">` +
+          `<span>🔌</span>` +
+          `<span>${escapeHtml(pluginName)}</span>` +
+          `<span class="badge ${badgeCls}">${escapeHtml(eventName)}</span>` +
+        `</div>` +
+        (evt?.timestamp ? `<span class="muted-text">${escapeHtml(evt.timestamp)}</span>` : '') +
+      `</div>` +
+      (summaryText ? `<div class="plugin-event-msg">${escapeHtml(summaryText)}</div>` : '') +
+      `<details class="plugin-card-details" data-detail-key="${escapeHtml(detailKey)}">` +
+        `<summary>查看插件事件载荷</summary>` +
+        `<pre class="plugin-event-payload">${escapeHtml(prettyJson(payloadObj))}</pre>` +
+      `</details>` +
+    `</div>`
+  );
+}
+
+export const CardRendererRegistry = (() => {
+  const renderers = new Map();
+
+  function register(key, rendererFn) {
+    if (!key || typeof rendererFn !== 'function') return;
+    renderers.set(String(key), rendererFn);
+  }
+
+  function unregister(key) {
+    renderers.delete(String(key));
+  }
+
+  function has(key) {
+    return renderers.has(String(key));
+  }
+
+  function render(evt, context = {}) {
+    const pluginName = String(evt?.plugin || evt?.plugin_name || evt?.source || 'plugin');
+    const eventName = String(evt?.event || evt?.event_name || evt?.kind || evt?.type || 'plugin_event');
+    const fn =
+      renderers.get(`${pluginName}:${eventName}`) ||
+      renderers.get(pluginName) ||
+      renderers.get(eventName) ||
+      renderers.get('*') ||
+      defaultPluginEventCardRenderer;
+    try {
+      return fn(evt, context);
+    } catch {
+      return defaultPluginEventCardRenderer(evt, context);
+    }
+  }
+
+  return { register, unregister, has, render };
+})();
+
+if (typeof window !== 'undefined') {
+  window.PyHarnessUI = {
+    CardRendererRegistry,
+    registerCardRenderer: CardRendererRegistry.register,
+  };
 }
 
 async function copyToClipboard(text, okMsg = '已复制到剪贴板') {
@@ -594,6 +716,47 @@ function showToast(message, type = 'info', durationMs = 3600) {
  * Auth & Identity Control
  * ============================================================================ */
 
+function createDefaultAuthState() {
+  return {
+    auth_mode: state.auth?.auth_mode || 'dev',
+    enforce_four_eyes: Boolean(state.auth?.enforce_four_eyes),
+    principal: {
+      user_id: 'anonymous',
+      tenant_id: 'default',
+      department: 'default',
+      roles: ['member'],
+      is_admin: false,
+      auth_method: 'dev_anonymous',
+    },
+  };
+}
+
+function clearUserSessionData() {
+  state.auth = createDefaultAuthState();
+  state.sessions = [];
+  state.projects = [];
+  state.selectedProjectId = '';
+  state.messages = [];
+  state.events = [];
+  state.stagedFiles = [];
+  state.seenEventIds.clear();
+  state.pendingApprovalsCount = 0;
+  state.adminData.overview = null;
+  state.adminData.usage = null;
+  state.adminData.approvals = [];
+  ['header-approval-badge', 'tab-badge-approvals'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.textContent = '0';
+      el.classList.add('hidden');
+    }
+  });
+  renderHeaderAuth();
+  renderAuthModalCurrent();
+  renderProjectSelects();
+  startNewSession();
+}
+
 async function loadAuthMe() {
   try {
     const data = await apiFetch('/api/v1/auth/me');
@@ -602,6 +765,8 @@ async function loadAuthMe() {
     renderAuthModalCurrent();
   } catch (err) {
     if (err.status === 401) {
+      setStoredToken('');
+      clearUserSessionData();
       showToast('当前会话需要身份认证，请登录或选择演示账号', 'warning', 5000);
       openModal('modal-auth');
       loadDemoAccounts();
@@ -629,14 +794,35 @@ async function loginWithPassword(username, password) {
   if (data && data.access_token) {
     setStoredToken(data.access_token);
   }
+  clearUserSessionData();
   showToast(`已切换为 ${data.principal?.user_id || username}`, 'success');
   closeModal('modal-auth');
+  await refreshAllAfterAuthChange();
+}
+
+async function handleLogout() {
+  try {
+    await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+  } catch {
+    // Best-effort server logout
+  }
+  setStoredToken('');
+  const rawEl = document.getElementById('raw-token-input');
+  if (rawEl) {
+    rawEl.value = '';
+    rawEl.type = 'password';
+  }
+  const visBtn = document.getElementById('btn-toggle-token-vis');
+  if (visBtn) visBtn.textContent = '显示';
+  clearUserSessionData();
+  showToast('已退出登录并清除本地凭证', 'info');
   await refreshAllAfterAuthChange();
 }
 
 async function refreshAllAfterAuthChange() {
   await loadAuthMe();
   await Promise.allSettled([
+    loadUiManifest(),
     loadProjects(),
     loadSessions(),
     refreshPendingApprovalsBadge(),
@@ -685,7 +871,12 @@ function renderAuthModalCurrent() {
 
   const rawTokenEl = document.getElementById('raw-token-input');
   if (rawTokenEl) {
+    rawTokenEl.type = 'password';
     rawTokenEl.value = getStoredToken();
+  }
+  const visBtn = document.getElementById('btn-toggle-token-vis');
+  if (visBtn) {
+    visBtn.textContent = '显示';
   }
 }
 
@@ -718,7 +909,7 @@ function renderDemoAccountsGrid() {
           `</div>` +
           `<div class="demo-account-desc">${escapeHtml(acc.description || '')}</div>` +
           `<button type="button" class="btn ${isCurrent ? 'btn-emerald' : 'btn-primary'} btn-sm btn-block" ` +
-            `data-action="demo-login" data-username="${escapeHtml(acc.username)}" data-password="${escapeHtml(acc.password || '')}">` +
+            `data-action="demo-login" data-username="${escapeHtml(acc.username)}">` +
             (isCurrent ? '✓ 当前已登录（重新签发）' : '⚡ 一键切换登录') +
           `</button>` +
         `</div>`
@@ -843,8 +1034,11 @@ function renderSessionList() {
 }
 
 function startNewSession() {
-  if (state.isRunning && state.streamAbort) {
-    state.streamAbort.abort();
+  sessionLoadSeq += 1;
+  if (state.streamAbort) {
+    const prev = state.streamAbort;
+    state.streamAbort = null;
+    prev.abort();
   }
   state.activeSessionId = generateSessionId();
   state.activeSessionTitle = '新对话';
@@ -853,6 +1047,7 @@ function startNewSession() {
   state.stagedFiles = [];
   state.messages = [];
   state.events = [];
+  state.seenEventIds.clear();
   state.lastSeq = 0;
   state.isRunning = false;
   state.lastTurnUsage = null;
@@ -915,10 +1110,13 @@ function buildUiMessagesFromHistory(rawMessages) {
 
 async function selectSession(sid) {
   if (!sid) return;
-  if (state.isRunning && state.streamAbort) {
-    state.streamAbort.abort();
-    state.isRunning = false;
+  const myLoadSeq = ++sessionLoadSeq;
+  if (state.streamAbort) {
+    const prev = state.streamAbort;
+    state.streamAbort = null;
+    prev.abort();
   }
+  state.isRunning = false;
 
   state.activeSessionId = sid;
   const meta = state.sessions.find((s) => s.session_id === sid);
@@ -926,6 +1124,7 @@ async function selectSession(sid) {
   state.auditVerification = null;
   state.lastTurnUsage = null;
   state.events = [];
+  state.seenEventIds.clear();
   state.lastSeq = 0;
 
   renderSessionList();
@@ -939,10 +1138,20 @@ async function selectSession(sid) {
     apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/files`),
   ]);
 
+  if (myLoadSeq !== sessionLoadSeq || state.activeSessionId !== sid) {
+    return;
+  }
+
   if (msgRes.status === 'fulfilled' && msgRes.value) {
     state.messages = buildUiMessagesFromHistory(msgRes.value.messages || []);
     if (msgRes.value.active_branch) {
       state.activeBranch = msgRes.value.active_branch;
+    }
+    if (msgRes.value.last_seq !== undefined && msgRes.value.last_seq !== null) {
+      const parsedLastSeq = Number(msgRes.value.last_seq);
+      if (Number.isFinite(parsedLastSeq) && parsedLastSeq >= 0) {
+        state.lastSeq = parsedLastSeq;
+      }
     }
   } else {
     state.messages = [];
@@ -1059,7 +1268,10 @@ function renderStagedFiles() {
   list.innerHTML = state.stagedFiles
     .map((f) => {
       const name = typeof f === 'string' ? f : f.filename || f.name || f.path || 'file';
-      const sizeText = formatBytes(f.size_bytes ?? f.size);
+      const sizeText =
+        typeof f === 'object' && f !== null && f.char_count !== undefined && f.char_count !== null
+          ? formatCharCount(f.char_count)
+          : formatBytes(f?.size_bytes ?? f?.size);
       return (
         `<span class="file-chip">` +
           `<span>📄 ${escapeHtml(name)}</span>` +
@@ -1071,8 +1283,10 @@ function renderStagedFiles() {
 }
 
 async function refreshSessionTree() {
+  const targetSid = state.activeSessionId;
   try {
-    const tree = await apiFetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/tree`);
+    const tree = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/tree`);
+    if (state.activeSessionId !== targetSid) return;
     if (tree) {
       state.activeBranch = tree.active_branch || state.activeBranch || 'main';
       state.branches =
@@ -1087,8 +1301,10 @@ async function refreshSessionTree() {
 }
 
 async function refreshSessionFiles() {
+  const targetSid = state.activeSessionId;
   try {
-    const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/files`);
+    const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/files`);
+    if (state.activeSessionId !== targetSid) return;
     state.stagedFiles = Array.isArray(data?.files) ? data.files : [];
     renderStagedFiles();
   } catch {
@@ -1138,6 +1354,11 @@ async function handleForkSession() {
     await loadSessions();
     if (res.new_session_id) {
       await selectSession(res.new_session_id);
+      const forkLastSeq = Number(res.last_seq ?? 0);
+      if (state.lastSeq === 0 && Number.isFinite(forkLastSeq) && forkLastSeq > 0) {
+        state.lastSeq = forkLastSeq;
+        renderEventWaterfallNow();
+      }
     }
   } catch (err) {
     showToast(`Fork 会话失败: ${err.message}`, 'error');
@@ -1181,8 +1402,19 @@ async function handleUploadSessionFile(file) {
       }
     );
     await refreshSessionFiles();
-    const extra = res?.rag_indexed || ingestToRag ? '（并已同步入库 RAG 知识库）' : '';
-    showToast(`文件「${file.name}」已挂载至会话沙箱工作区${extra}`, 'success');
+    if (res?.rag_warning) {
+      showToast(
+        `文件「${file.name}」已挂载至会话沙箱工作区，但 RAG 入库告警: ${res.rag_warning}`,
+        'warning',
+        5500
+      );
+    } else if (res?.rag_stats) {
+      const chunks = res.rag_stats.children_indexed ?? res.rag_stats.chunks_indexed;
+      const chunkNote = chunks != null ? `，切分 ${chunks} 块` : '';
+      showToast(`文件「${file.name}」已挂载至会话沙箱工作区（并已同步入库 RAG 知识库${chunkNote}）`, 'success');
+    } else {
+      showToast(`文件「${file.name}」已挂载至会话沙箱工作区`, 'success');
+    }
   } catch (err) {
     showToast(`文件上传失败: ${err.message}`, 'error');
   } finally {
@@ -1209,15 +1441,16 @@ function createAssistantMessageObj(overrides = {}) {
     subagents: [],
     approvals: [],
     questions: [],
+    pluginEvents: [],
     notices: [],
     usage: null,
     ...overrides,
   };
 }
 
-function getOrCreateActiveAssistantMessage() {
+function getOrCreateActiveAssistantMessage(allowFinished = false) {
   const last = state.messages[state.messages.length - 1];
-  if (last && last.role === 'assistant') {
+  if (last && last.role === 'assistant' && (last.streaming || allowFinished)) {
     return last;
   }
   const created = createAssistantMessageObj({ streaming: true });
@@ -1226,6 +1459,7 @@ function getOrCreateActiveAssistantMessage() {
 }
 
 async function consumeSSEStream(response, onFrame) {
+  if (!response.body) return;
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
@@ -1256,19 +1490,29 @@ async function consumeSSEStream(response, onFrame) {
     onFrame({ id, event: eventName, data: parsed });
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const parts = buffer.split(/\r?\n\r?\n/);
-    buffer = parts.pop() || '';
-    for (const part of parts) {
-      if (part.trim()) dispatchBlock(part);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() || '';
+      for (const part of parts) {
+        if (part.trim()) dispatchBlock(part);
+      }
     }
-  }
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    dispatchBlock(buffer);
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const part of buffer.split(/\r?\n\r?\n/)) {
+        if (part.trim()) dispatchBlock(part);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if reader lock is already released
+    }
   }
 }
 
@@ -1291,6 +1535,7 @@ function pushWaterfallEvent(evtType, seq, payload) {
   }
 
   state.events.push({
+    uid: `evt_${++waterfallEventCounter}`,
     eventType: evtType,
     seq: seq || state.lastSeq,
     time: nowStr,
@@ -1307,18 +1552,63 @@ function pushWaterfallEvent(evtType, seq, payload) {
   scheduleWaterfallRender();
 }
 
-function handleSSEFrame(frame) {
+function handleSSEFrame(frame, options = {}) {
+  const { isReplay = false } = options;
   const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
   const evtType = data.event_type || frame.event || 'message';
   const payload = data.payload && typeof data.payload === 'object' ? data.payload : data;
-  const seqNum = Number(data.seq ?? frame.id ?? 0);
+  const rawSeq = data.seq ?? frame.id;
+  const seqNum = rawSeq !== undefined && rawSeq !== null && rawSeq !== '' ? Number(rawSeq) : NaN;
+  const eventId = data.event_id ? String(data.event_id) : '';
+
+  if (eventId && state.seenEventIds.has(eventId)) {
+    return;
+  }
+  if (isReplay && Number.isFinite(seqNum) && seqNum > 0 && seqNum <= state.lastSeq) {
+    return;
+  }
+  if (eventId) {
+    rememberEventId(eventId);
+  }
   if (Number.isFinite(seqNum) && seqNum > state.lastSeq) {
     state.lastSeq = seqNum;
   }
 
-  pushWaterfallEvent(evtType, seqNum, payload);
+  pushWaterfallEvent(evtType, Number.isFinite(seqNum) ? seqNum : state.lastSeq, payload);
 
-  const msg = getOrCreateActiveAssistantMessage();
+  if (evtType === 'turn_start') {
+    const last = state.messages[state.messages.length - 1];
+    if (
+      isReplay &&
+      payload.user_input &&
+      (!last || (last.role !== 'user' && !(last.role === 'assistant' && last.streaming && !last.content)))
+    ) {
+      state.messages.push({
+        id: `usr_replay_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        role: 'user',
+        content: String(payload.user_input),
+      });
+    }
+    const tail = state.messages[state.messages.length - 1];
+    if (!tail || tail.role !== 'assistant' || !tail.streaming || tail.content) {
+      if (tail && tail.role === 'assistant') {
+        tail.streaming = false;
+      }
+      state.messages.push(createAssistantMessageObj({ streaming: true }));
+    }
+    scheduleChatRender();
+    return;
+  }
+
+  const allowFinished = [
+    'turn_complete',
+    'turn_cancelled',
+    'approval_resolved',
+    'question_answered',
+    'plugin_event',
+    'error',
+  ].includes(evtType);
+  const msg = getOrCreateActiveAssistantMessage(allowFinished);
 
   switch (evtType) {
     case 'skills_activated': {
@@ -1492,7 +1782,7 @@ function handleSSEFrame(frame) {
     case 'policy_evaluated': {
       msg.policyAlerts.push({
         tool_name: payload.tool_name || '',
-        decision: payload.decision || payload.would_action || 'allow',
+        decision: payload.action || payload.decision || payload.would_action || 'allow',
         mode: payload.mode || 'enforce',
         rule_id: payload.rule_id || '',
         reason: payload.reason || '',
@@ -1587,6 +1877,20 @@ function handleSSEFrame(frame) {
       break;
     }
 
+    case 'plugin_event': {
+      if (!Array.isArray(msg.pluginEvents)) msg.pluginEvents = [];
+      msg.pluginEvents.push({
+        plugin: payload.plugin || payload.plugin_name || payload.source || 'plugin',
+        event: payload.event || payload.event_name || payload.kind || payload.type || 'plugin_event',
+        title: payload.title || '',
+        message: payload.message || payload.summary || '',
+        status: payload.status || payload.severity || 'info',
+        data: payload.data !== undefined ? payload.data : payload,
+        timestamp: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+      });
+      break;
+    }
+
     case 'error': {
       msg.notices.push({
         kind: 'security',
@@ -1606,6 +1910,7 @@ async function sendChatMessage(rawText) {
   const text = (rawText || '').trim();
   if (!text || state.isRunning) return;
 
+  const targetSid = state.activeSessionId;
   const isFirstMsg = state.messages.length === 0;
   if (isFirstMsg && state.activeSessionTitle === '新对话') {
     state.activeSessionTitle = text.slice(0, 32) + (text.length > 32 ? '…' : '');
@@ -1620,8 +1925,9 @@ async function sendChatMessage(rawText) {
   const assistantMsg = createAssistantMessageObj({ streaming: true });
   state.messages.push(assistantMsg);
 
+  const myController = new AbortController();
   state.isRunning = true;
-  state.streamAbort = new AbortController();
+  state.streamAbort = myController;
   updateComposerState();
   renderChatMessagesNow(true);
 
@@ -1629,9 +1935,9 @@ async function sendChatMessage(rawText) {
     const res = await fetch('/api/v1/chat/stream', {
       method: 'POST',
       headers: buildAuthHeaders(true),
-      signal: state.streamAbort.signal,
+      signal: myController.signal,
       body: JSON.stringify({
-        session_id: state.activeSessionId,
+        session_id: targetSid,
         message: text,
         timezone: getLocalTimezone(),
         project_id: state.selectedProjectId || 'default',
@@ -1643,6 +1949,8 @@ async function sendChatMessage(rawText) {
       assistantMsg.streaming = false;
       assistantMsg.notices.push({ kind: 'security', text: `请求被拦截 (HTTP ${res.status}): ${detail}` });
       if (res.status === 401) {
+        setStoredToken('');
+        clearUserSessionData();
         openModal('modal-auth');
         loadDemoAccounts();
       }
@@ -1650,7 +1958,7 @@ async function sendChatMessage(rawText) {
       return;
     }
 
-    await consumeSSEStream(res, handleSSEFrame);
+    await consumeSSEStream(res, (frame) => handleSSEFrame(frame, { isReplay: false }));
   } catch (err) {
     if (err.name === 'AbortError') {
       assistantMsg.notices.push({ kind: 'policy', text: '连接已中止' });
@@ -1660,17 +1968,23 @@ async function sendChatMessage(rawText) {
     }
   } finally {
     assistantMsg.streaming = false;
-    state.isRunning = false;
-    state.streamAbort = null;
-    updateComposerState();
-    renderChatMessagesNow();
-    renderEventWaterfallNow();
-    await Promise.allSettled([
-      loadSessions(),
-      refreshSessionTree(),
-      refreshSessionFiles(),
-      refreshPendingApprovalsBadge(),
-    ]);
+    if (state.streamAbort === myController) {
+      state.isRunning = false;
+      state.streamAbort = null;
+      updateComposerState();
+      renderChatMessagesNow();
+      renderEventWaterfallNow();
+      if (state.activeSessionId === targetSid) {
+        await Promise.allSettled([
+          loadSessions(),
+          refreshSessionTree(),
+          refreshSessionFiles(),
+          refreshPendingApprovalsBadge(),
+        ]);
+      } else {
+        await Promise.allSettled([loadSessions(), refreshPendingApprovalsBadge()]);
+      }
+    }
   }
 }
 
@@ -1679,37 +1993,47 @@ async function reconnectCurrentStream() {
     showToast('当前已有活动流连接', 'info');
     return;
   }
+  const myController = new AbortController();
+  const targetSid = state.activeSessionId;
   state.isRunning = true;
-  state.streamAbort = new AbortController();
+  state.streamAbort = myController;
   updateComposerState();
   showToast(`正在从 seq #${state.lastSeq} 断线重连...`, 'info');
 
   try {
-    const url = `/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/stream?after_seq=${state.lastSeq}`;
+    const url = `/api/v1/sessions/${encodeURIComponent(targetSid)}/stream?after_seq=${state.lastSeq}`;
     const res = await fetch(url, {
       method: 'GET',
       headers: buildAuthHeaders(false),
-      signal: state.streamAbort.signal,
+      signal: myController.signal,
     });
     if (!res.ok) {
       const detail = await extractErrorDetail(res);
+      if (res.status === 401) {
+        setStoredToken('');
+        clearUserSessionData();
+        openModal('modal-auth');
+        loadDemoAccounts();
+      }
       showToast(`断线重连失败 (${res.status}): ${detail}`, 'error');
       return;
     }
-    await consumeSSEStream(res, handleSSEFrame);
+    await consumeSSEStream(res, (frame) => handleSSEFrame(frame, { isReplay: true }));
     showToast('事件流重放 / 重连完成', 'success');
   } catch (err) {
     if (err.name !== 'AbortError') {
       showToast(`断线重连异常: ${err.message}`, 'error');
     }
   } finally {
-    const last = state.messages[state.messages.length - 1];
-    if (last && last.role === 'assistant') last.streaming = false;
-    state.isRunning = false;
-    state.streamAbort = null;
-    updateComposerState();
-    renderChatMessagesNow();
-    renderEventWaterfallNow();
+    if (state.streamAbort === myController) {
+      const last = state.messages[state.messages.length - 1];
+      if (last && last.role === 'assistant') last.streaming = false;
+      state.isRunning = false;
+      state.streamAbort = null;
+      updateComposerState();
+      renderChatMessagesNow();
+      renderEventWaterfallNow();
+    }
   }
 }
 
@@ -1746,13 +2070,30 @@ async function sendFollowupDirective() {
 }
 
 async function cancelActiveTurn() {
+  const activeAbort = state.streamAbort;
+  let fallbackTimer = null;
+  if (activeAbort) {
+    fallbackTimer = window.setTimeout(() => {
+      if (state.streamAbort === activeAbort && state.isRunning) {
+        activeAbort.abort();
+      }
+    }, 1500);
+  }
   try {
     await apiFetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/cancel`, {
       method: 'POST',
     });
     showToast('⏹ 已发送取消指令', 'warning');
   } catch (err) {
-    showToast(`取消失败: ${err.message}`, 'error');
+    if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
+    if (activeAbort && state.streamAbort === activeAbort) {
+      activeAbort.abort();
+    } else if (state.isRunning) {
+      state.isRunning = false;
+      state.streamAbort = null;
+      updateComposerState();
+    }
+    showToast(`取消失败，已本地中止连接: ${err.message}`, 'error');
   }
 }
 
@@ -1909,7 +2250,7 @@ function renderAssistantMessageHtml(msg) {
       )
       .join('');
     parts.push(
-      `<details class="trace-details" ${msg.streaming ? 'open' : ''}>` +
+      `<details class="trace-details" data-detail-key="think:${escapeHtml(msg.id)}" ${msg.streaming ? 'open' : ''}>` +
         `<summary>🧠 推理与规划过程（${msg.thinkingSteps.length} 步）</summary>` +
         `<div class="trace-details-body">${stepsHtml}</div>` +
       `</details>`
@@ -1969,7 +2310,7 @@ function renderAssistantMessageHtml(msg) {
   // Tool Calls & Results
   if (msg.toolCalls && msg.toolCalls.length > 0) {
     const tcHtml = msg.toolCalls
-      .map((tc) => {
+      .map((tc, idx) => {
         const statusBadge =
           tc.status === 'running'
             ? '<span class="badge badge-blue">执行中</span>'
@@ -1984,8 +2325,9 @@ function renderAssistantMessageHtml(msg) {
         if (tc.output) {
           bodyLines.push(`// Output\n${tc.output}`);
         }
+        const detailKey = `tool:${msg.id}:${tc.tool_call_id || idx}`;
         return (
-          `<details class="tool-item">` +
+          `<details class="tool-item" data-detail-key="${escapeHtml(detailKey)}">` +
             `<summary>` +
               `<div class="tool-item-left">` +
                 `<span>🔧</span>` +
@@ -2094,6 +2436,13 @@ function renderAssistantMessageHtml(msg) {
     }
   }
 
+  // Plugin Event Cards (CardRendererRegistry)
+  if (msg.pluginEvents && msg.pluginEvents.length > 0) {
+    msg.pluginEvents.forEach((pe, idx) => {
+      parts.push(CardRendererRegistry.render(pe, { msgId: msg.id, idx }));
+    });
+  }
+
   // Steering / Follow-up / System Notices
   for (const n of msg.notices || []) {
     parts.push(`<div class="alert-banner ${escapeHtml(n.kind || 'steer')}">${escapeHtml(n.text)}</div>`);
@@ -2133,13 +2482,20 @@ function renderChatMessagesNow(forceScroll = false) {
   const container = document.getElementById('chat-messages');
   if (!container) return;
 
+  const prevScrollTop = container.scrollTop;
   const isNearBottom =
-    forceScroll || container.scrollHeight - container.scrollTop - container.clientHeight < 140;
+    forceScroll || container.scrollHeight - container.scrollTop - container.clientHeight <= 80;
 
   if (state.messages.length === 0) {
     container.innerHTML = renderWelcomeHeroHtml();
     return;
   }
+
+  // Preserve open/closed state of <details> blocks across streaming re-renders
+  const detailStates = new Map();
+  container.querySelectorAll('details[data-detail-key]').forEach((el) => {
+    detailStates.set(el.dataset.detailKey, el.open);
+  });
 
   // Preserve active input focus if user is typing in an inline approval/question field
   const activeEl = document.activeElement;
@@ -2165,6 +2521,15 @@ function renderChatMessagesNow(forceScroll = false) {
     })
     .join('');
 
+  if (detailStates.size > 0) {
+    container.querySelectorAll('details[data-detail-key]').forEach((el) => {
+      const key = el.dataset.detailKey;
+      if (detailStates.has(key)) {
+        el.open = Boolean(detailStates.get(key));
+      }
+    });
+  }
+
   if (restoreFocusSelector) {
     const nextInput = container.querySelector(restoreFocusSelector);
     if (nextInput) {
@@ -2181,6 +2546,8 @@ function renderChatMessagesNow(forceScroll = false) {
 
   if (isNearBottom) {
     container.scrollTop = container.scrollHeight;
+  } else {
+    container.scrollTop = prevScrollTop;
   }
 }
 
@@ -2188,6 +2555,7 @@ function eventAccentColor(eventType) {
   if (!eventType) return '#3b82f6';
   if (eventType.includes('approval')) return '#f59e0b';
   if (eventType.includes('question')) return '#06b6d4';
+  if (eventType.includes('plugin')) return '#06b6d4';
   if (eventType.includes('steered') || eventType.includes('followup')) return '#f97316';
   if (eventType.includes('artifact')) return '#10b981';
   if (eventType.includes('security') || eventType.includes('policy') || eventType === 'error') return '#f43f5e';
@@ -2246,20 +2614,34 @@ function renderEventWaterfallNow() {
     return;
   }
 
+  const prevScrollTop = listEl.scrollTop;
+  const isNearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight <= 80;
+  const openDetailKeys = new Set();
+  listEl.querySelectorAll('details[data-detail-key][open]').forEach((el) => {
+    openDetailKeys.add(el.dataset.detailKey);
+  });
+
   listEl.innerHTML = state.events
-    .map(
-      (ev) =>
-        `<details class="evt-card" style="border-left-color:${eventAccentColor(ev.eventType)}">` +
+    .map((ev, idx) => {
+      const detailKey = `evt:${ev.uid || `${ev.seq}_${ev.eventType}_${idx}`}`;
+      const openAttr = openDetailKeys.has(detailKey) ? ' open' : '';
+      return (
+        `<details class="evt-card" data-detail-key="${escapeHtml(detailKey)}" style="border-left-color:${eventAccentColor(ev.eventType)}"${openAttr}>` +
           `<summary>` +
             `<span class="evt-type-name">${escapeHtml(ev.eventType)}</span>` +
             `<span class="evt-meta">#${escapeHtml(ev.seq)} · ${escapeHtml(ev.time)}</span>` +
           `</summary>` +
           `<pre class="evt-payload">${escapeHtml(prettyJson(ev.payload))}</pre>` +
         `</details>`
-    )
+      );
+    })
     .join('');
 
-  listEl.scrollTop = listEl.scrollHeight;
+  if (isNearBottom) {
+    listEl.scrollTop = listEl.scrollHeight;
+  } else {
+    listEl.scrollTop = prevScrollTop;
+  }
 }
 
 /* ============================================================================
@@ -2305,8 +2687,136 @@ async function openArtifactViewer(artifactId, append = false) {
 }
 
 /* ============================================================================
- * VIEW 2: ENTERPRISE ADMIN CONSOLE (7 SUB-TABS)
+ * VIEW 2: ENTERPRISE ADMIN CONSOLE (7 BUILT-IN + DYNAMIC PLUGIN TABS)
  * ============================================================================ */
+
+function normalizeManifestTab(raw, idx) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || raw.tab_id || raw.key || raw.plugin || `plugin_${idx}`).trim();
+  if (!id) return null;
+  const endpoint = String(raw.endpoint || raw.api_endpoint || raw.base_url || '').trim();
+  return {
+    id,
+    tabKey: `plugin:${id}`,
+    plugin: String(raw.plugin || raw.plugin_name || id),
+    title: String(raw.title || raw.label || raw.name || id),
+    subtitle: String(raw.subtitle || raw.description || `插件扩展管理 (${endpoint || id})`),
+    icon: String(raw.icon || '🧩'),
+    endpoint,
+    test_endpoint: raw.test_endpoint ? String(raw.test_endpoint).trim() : '',
+    delete_endpoint: raw.delete_endpoint ? String(raw.delete_endpoint).trim() : '',
+    id_field: raw.id_field ? String(raw.id_field).trim() : '',
+    items_key: raw.items_key ? String(raw.items_key).trim() : '',
+    supports_test: raw.supports_test !== false,
+    supports_delete: raw.supports_delete !== false,
+    actions: Array.isArray(raw.actions) ? raw.actions.map((a) => String(a).toLowerCase()) : null,
+    fields: Array.isArray(raw.fields) ? raw.fields : [],
+    columns: Array.isArray(raw.columns) ? raw.columns : null,
+  };
+}
+
+function getPluginTabByKey(tabKey) {
+  if (!tabKey) return null;
+  const clean = String(tabKey).startsWith('plugin:') ? String(tabKey).slice(7) : String(tabKey);
+  return state.pluginTabs.find((t) => t.id === clean || t.tabKey === tabKey) || null;
+}
+
+function renderPluginSidebarTabs() {
+  const host = document.getElementById('admin-plugin-tabs');
+  if (!host) return;
+  if (!state.pluginTabs || state.pluginTabs.length === 0) {
+    host.innerHTML = '';
+    host.classList.add('hidden');
+    return;
+  }
+  host.classList.remove('hidden');
+  const buttonsHtml = state.pluginTabs
+    .map(
+      (tab) =>
+        `<button type="button" class="admin-tab-btn ${state.adminTab === tab.tabKey ? 'active' : ''}" data-admin-tab="${escapeHtml(tab.tabKey)}">` +
+          `<span class="tab-ico">${escapeHtml(tab.icon)}</span>` +
+          `<span class="tab-label">${escapeHtml(tab.title)}</span>` +
+        `</button>`
+    )
+    .join('');
+  host.innerHTML = `<div class="admin-plugin-divider">扩展插件</div>${buttonsHtml}`;
+}
+
+function extractManifestTabs(manifest) {
+  const collected = [];
+  if (!manifest || typeof manifest !== 'object') return collected;
+
+  const pushTab = (rawTab, fallbackPlugin) => {
+    if (!rawTab || typeof rawTab !== 'object') return;
+    collected.push(fallbackPlugin && !rawTab.plugin ? { ...rawTab, plugin: fallbackPlugin } : rawTab);
+  };
+
+  for (const key of ['admin_tabs', 'tabs', 'ui_tabs']) {
+    if (Array.isArray(manifest[key])) {
+      manifest[key].forEach((t) => pushTab(t, manifest.plugin));
+    }
+  }
+  if (manifest.tab && typeof manifest.tab === 'object') {
+    pushTab(manifest.tab, manifest.plugin);
+  }
+  if (manifest.admin_tab && typeof manifest.admin_tab === 'object') {
+    pushTab(manifest.admin_tab, manifest.plugin);
+  }
+
+  for (const listKey of ['plugins', 'manifests']) {
+    if (Array.isArray(manifest[listKey])) {
+      for (const entry of manifest[listKey]) {
+        if (!entry || typeof entry !== 'object') continue;
+        const pName = entry.plugin || entry.name || '';
+        const nested = extractManifestTabs(entry);
+        if (nested.length > 0) {
+          nested.forEach((t) => pushTab(t, pName));
+        } else if (entry.endpoint || entry.api_endpoint || Array.isArray(entry.fields)) {
+          pushTab(entry, pName);
+        }
+      }
+    }
+  }
+
+  const seen = new Set();
+  return collected.filter((t, idx) => {
+    const key = String(t.id || t.tab_id || t.endpoint || idx);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function registerManifestAdminTabs(manifest) {
+  const rawTabs = extractManifestTabs(manifest);
+  state.pluginTabs = rawTabs.map((t, idx) => normalizeManifestTab(t, idx)).filter(Boolean);
+  renderPluginSidebarTabs();
+  if (state.adminTab.startsWith('plugin:') && !getPluginTabByKey(state.adminTab)) {
+    state.adminTab = 'overview';
+  }
+}
+
+async function loadUiManifest() {
+  try {
+    const res = await fetch('/api/v1/ui/manifest', {
+      method: 'GET',
+      headers: buildAuthHeaders(false),
+    });
+    if (!res.ok) {
+      return null;
+    }
+    const manifest = await res.json();
+    state.uiManifest = manifest && typeof manifest === 'object' ? manifest : null;
+    if (manifest?.version) {
+      syncVersionBadge(manifest.version);
+    }
+    registerManifestAdminTabs(manifest);
+    return state.uiManifest;
+  } catch {
+    // Gracefully ignore 404 or network errors when manifest endpoint is unavailable
+    return null;
+  }
+}
 
 function switchMode(mode) {
   state.mode = mode;
@@ -2317,50 +2827,59 @@ function switchMode(mode) {
 
   if (mode === 'admin') {
     loadCurrentAdminTab();
+  } else {
+    adminLoadSeq += 1;
   }
 }
 
 function switchAdminTab(tab) {
-  if (!ADMIN_TAB_META[tab]) return;
-  state.adminTab = tab;
+  const builtInMeta = ADMIN_TAB_META[tab];
+  const pluginTab = builtInMeta ? null : getPluginTabByKey(tab);
+  if (!builtInMeta && !pluginTab) return;
+
+  state.adminTab = builtInMeta ? tab : pluginTab.tabKey;
   document.querySelectorAll('.admin-tab-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.adminTab === tab);
+    btn.classList.toggle('active', btn.dataset.adminTab === state.adminTab);
   });
-  const meta = ADMIN_TAB_META[tab];
   const titleEl = document.getElementById('admin-page-title');
   const subEl = document.getElementById('admin-page-subtitle');
-  if (titleEl) titleEl.textContent = meta.title;
-  if (subEl) subEl.textContent = meta.subtitle;
+  if (titleEl) titleEl.textContent = builtInMeta ? builtInMeta.title : pluginTab.title;
+  if (subEl) subEl.textContent = builtInMeta ? builtInMeta.subtitle : pluginTab.subtitle;
 
   loadCurrentAdminTab();
 }
 
 async function loadCurrentAdminTab() {
+  const myAdminSeq = ++adminLoadSeq;
   const container = document.getElementById('admin-content');
   if (container) {
     container.innerHTML = '<div class="empty-mini">正在加载企业控制面数据...</div>';
   }
+  if (state.adminTab.startsWith('plugin:')) {
+    await loadPluginTab(state.adminTab, myAdminSeq);
+    return;
+  }
   switch (state.adminTab) {
     case 'overview':
-      await loadOverviewTab();
+      await loadOverviewTab(myAdminSeq);
       break;
     case 'rag':
-      await loadRagTab();
+      await loadRagTab(myAdminSeq);
       break;
     case 'skills':
-      await loadSkillsTab();
+      await loadSkillsTab(myAdminSeq);
       break;
     case 'mcp':
-      await loadMcpTab();
+      await loadMcpTab(myAdminSeq);
       break;
     case 'governance':
-      await loadGovernanceTab();
+      await loadGovernanceTab(myAdminSeq);
       break;
     case 'memories':
-      await loadMemoriesTab();
+      await loadMemoriesTab(myAdminSeq);
       break;
     case 'scheduler':
-      await loadSchedulerTab();
+      await loadSchedulerTab(myAdminSeq);
       break;
     default:
       break;
@@ -2378,16 +2897,16 @@ function renderRbacNotice(errMsg) {
 
 /* --- Tab 1: Overview & FinOps --- */
 
-async function loadOverviewTab() {
+async function loadOverviewTab(expectedSeq = ++adminLoadSeq) {
   const [ovRes, usageRes] = await Promise.allSettled([
     apiFetch('/api/v1/admin/overview'),
     apiFetch('/api/v1/admin/usage'),
   ]);
+  if (expectedSeq !== adminLoadSeq || state.adminTab !== 'overview') return;
 
   if (ovRes.status === 'fulfilled') {
     state.adminData.overview = ovRes.value;
-    const verEl = document.getElementById('header-version-badge');
-    if (verEl && ovRes.value?.version) verEl.textContent = `v${ovRes.value.version}`;
+    syncVersionBadge(ovRes.value?.version);
     updateAdminTabBadgesFromOverview(ovRes.value);
   } else {
     state.adminData.overview = null;
@@ -2530,9 +3049,10 @@ function renderOverviewTab() {
 
 /* --- Tab 2: Knowledge Base (RAG) --- */
 
-async function loadRagTab() {
+async function loadRagTab(expectedSeq = ++adminLoadSeq) {
   try {
     const data = await apiFetch('/api/v1/rag/documents');
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== 'rag') return;
     state.adminData.ragDocs = Array.isArray(data?.documents) ? data.documents : [];
     const badge = document.getElementById('tab-badge-rag');
     if (badge) {
@@ -2540,6 +3060,7 @@ async function loadRagTab() {
       badge.classList.toggle('hidden', state.adminData.ragDocs.length === 0);
     }
   } catch (err) {
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== 'rag') return;
     showToast(`加载知识库文档失败: ${err.message}`, 'error');
     state.adminData.ragDocs = [];
   }
@@ -2711,9 +3232,10 @@ async function uploadRagDocument(file) {
 
 /* --- Tab 3: Skill Lifecycle --- */
 
-async function loadSkillsTab() {
+async function loadSkillsTab(expectedSeq = ++adminLoadSeq) {
   try {
     const data = await apiFetch('/api/v1/skills/readiness');
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== 'skills') return;
     state.adminData.skills = Array.isArray(data?.skills) ? data.skills : [];
     state.adminData.skillStats = data?.invocation_stats || {};
     const badge = document.getElementById('tab-badge-skills');
@@ -2722,6 +3244,7 @@ async function loadSkillsTab() {
       badge.classList.toggle('hidden', state.adminData.skills.length === 0);
     }
   } catch (err) {
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== 'skills') return;
     showToast(`加载 Skill 诊断失败: ${err.message}`, 'error');
   }
   renderSkillsTab();
@@ -2784,11 +3307,12 @@ function renderSkillsTab() {
 
 /* --- Tab 4: MCP & Tools Directory --- */
 
-async function loadMcpTab() {
+async function loadMcpTab(expectedSeq = ++adminLoadSeq) {
   const [toolsRes, mcpRes] = await Promise.allSettled([
     apiFetch('/api/v1/admin/tools'),
     apiFetch('/api/v1/admin/mcp/servers'),
   ]);
+  if (expectedSeq !== adminLoadSeq || state.adminTab !== 'mcp') return;
 
   state.adminData.tools =
     toolsRes.status === 'fulfilled' && Array.isArray(toolsRes.value?.tools)
@@ -2920,13 +3444,14 @@ function renderMcpTab() {
 
 /* --- Tab 5: Security Governance Center --- */
 
-async function loadGovernanceTab() {
+async function loadGovernanceTab(expectedSeq = ++adminLoadSeq) {
   const [apRes, polRes, topRes, credRes] = await Promise.allSettled([
     apiFetch('/api/v1/approvals'),
     apiFetch('/api/v1/admin/policies'),
     apiFetch('/api/v1/admin/topics'),
     apiFetch('/api/v1/admin/credentials/targets'),
   ]);
+  if (expectedSeq !== adminLoadSeq || state.adminTab !== 'governance') return;
 
   state.adminData.approvals =
     apRes.status === 'fulfilled' && Array.isArray(apRes.value?.pending) ? apRes.value.pending : [];
@@ -3231,15 +3756,17 @@ function bindGovernanceForms() {
 
 /* --- Tab 6: Long-Term Memories --- */
 
-async function loadMemoriesTab() {
+async function loadMemoriesTab(expectedSeq = ++adminLoadSeq) {
   const params = new URLSearchParams();
   if (state.adminData.memoryProjectFilter) params.set('project_id', state.adminData.memoryProjectFilter);
   if (state.adminData.memoryQuery.trim()) params.set('query', state.adminData.memoryQuery.trim());
   const qs = params.toString() ? `?${params.toString()}` : '';
   try {
     const data = await apiFetch(`/api/v1/memories${qs}`);
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== 'memories') return;
     state.adminData.memories = Array.isArray(data?.memories) ? data.memories : [];
   } catch (err) {
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== 'memories') return;
     showToast(`加载长期记忆失败: ${err.message}`, 'error');
     state.adminData.memories = [];
   }
@@ -3348,9 +3875,10 @@ function renderMemoriesTab() {
 
 /* --- Tab 7: Autonomous Scheduled Tasks --- */
 
-async function loadSchedulerTab() {
+async function loadSchedulerTab(expectedSeq = ++adminLoadSeq) {
   try {
     const data = await apiFetch('/api/v1/tasks/scheduled');
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== 'scheduler') return;
     state.adminData.scheduledTasks = Array.isArray(data?.tasks) ? data.tasks : [];
     state.adminData.scheduledRuns = Array.isArray(data?.recent_runs) ? data.recent_runs : [];
     const badge = document.getElementById('tab-badge-tasks');
@@ -3359,6 +3887,7 @@ async function loadSchedulerTab() {
       badge.classList.toggle('hidden', state.adminData.scheduledTasks.length === 0);
     }
   } catch (err) {
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== 'scheduler') return;
     showToast(`加载定时任务失败: ${err.message}`, 'error');
   }
   renderSchedulerTab();
@@ -3501,11 +4030,356 @@ function renderSchedulerTab() {
   });
 }
 
+/* --- Dynamic Plugin Admin Tabs (Manifest-Driven, Zero Hardcoding) --- */
+
+function extractPluginListItems(res, tab) {
+  if (Array.isArray(res)) return res;
+  if (!res || typeof res !== 'object') return [];
+  if (tab.items_key && Array.isArray(res[tab.items_key])) return res[tab.items_key];
+  if (Array.isArray(res.items)) return res.items;
+  if (Array.isArray(res[tab.id])) return res[tab.id];
+  if (Array.isArray(res.data)) return res.data;
+  for (const val of Object.values(res)) {
+    if (Array.isArray(val)) return val;
+  }
+  return [];
+}
+
+function extractPluginItemId(item, tab) {
+  if (!item || typeof item !== 'object') return '';
+  if (tab.id_field && item[tab.id_field] !== undefined && item[tab.id_field] !== null) {
+    return String(item[tab.id_field]);
+  }
+  const fallback =
+    item.id ?? item.webhook_id ?? item.target_id ?? item.rule_id ?? item.key ?? item.name ?? '';
+  return String(fallback);
+}
+
+function formatPluginCellValue(key, val) {
+  if (/secret|password|token/i.test(String(key))) {
+    return val ? '<span class="muted-text">••••••</span>' : '<span class="muted-text">—</span>';
+  }
+  if (val === null || val === undefined || val === '') {
+    return '<span class="muted-text">—</span>';
+  }
+  if (typeof val === 'boolean') {
+    return `<span class="badge ${val ? 'badge-emerald' : 'badge-slate'}">${val ? '启用' : '停用'}</span>`;
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) return '<span class="muted-text">—</span>';
+    return `<div class="chips-row">${val.map((v) => `<span class="mono-chip">${escapeHtml(v)}</span>`).join('')}</div>`;
+  }
+  if (typeof val === 'object') {
+    return `<span class="mono-cell preview-cell">${escapeHtml(JSON.stringify(val))}</span>`;
+  }
+  if (/_at_ms$/i.test(String(key))) {
+    return `<span class="muted-text">${escapeHtml(formatDateTime(val))}</span>`;
+  }
+  return escapeHtml(String(val));
+}
+
+function renderPluginFormFieldHtml(field, idx) {
+  const name = String(field?.name || `field_${idx}`);
+  const label = String(field?.label || name);
+  const type = String(field?.type || 'text').toLowerCase();
+  const req = field?.required ? 'required' : '';
+  const placeholder = escapeHtml(field?.placeholder || '');
+  const defVal = field?.default !== undefined && field?.default !== null ? field.default : '';
+  const inputId = `plugin-field-${escapeHtml(name)}-${idx}`;
+
+  if (type === 'checkbox' || type === 'boolean' || type === 'bool') {
+    const checked = defVal === true || defVal === 'true' || defVal === 1 ? 'checked' : '';
+    return (
+      `<div class="form-group">` +
+        `<label for="${inputId}">${escapeHtml(label)}</label>` +
+        `<label class="plugin-checkbox-row">` +
+          `<input type="checkbox" id="${inputId}" data-plugin-field="${escapeHtml(name)}" data-field-type="boolean" ${checked} />` +
+          `<span>${escapeHtml(field?.description || '启用')}</span>` +
+        `</label>` +
+      `</div>`
+    );
+  }
+
+  if (type === 'select' && Array.isArray(field?.options)) {
+    const optsHtml = field.options
+      .map((opt) => {
+        const v = typeof opt === 'object' && opt !== null ? String(opt.value ?? opt.id ?? '') : String(opt);
+        const l = typeof opt === 'object' && opt !== null ? String(opt.label ?? opt.value ?? '') : String(opt);
+        const sel = String(defVal) === v ? 'selected' : '';
+        return `<option value="${escapeHtml(v)}" ${sel}>${escapeHtml(l)}</option>`;
+      })
+      .join('');
+    return (
+      `<div class="form-group">` +
+        `<label for="${inputId}">${escapeHtml(label)}</label>` +
+        `<select id="${inputId}" class="select-input" data-plugin-field="${escapeHtml(name)}" data-field-type="select" ${req}>${optsHtml}</select>` +
+      `</div>`
+    );
+  }
+
+  if (type === 'textarea' || type === 'json') {
+    const valStr = typeof defVal === 'object' ? JSON.stringify(defVal) : String(defVal);
+    return (
+      `<div class="form-group">` +
+        `<label for="${inputId}">${escapeHtml(label)}</label>` +
+        `<textarea id="${inputId}" class="text-input" rows="2" data-plugin-field="${escapeHtml(name)}" data-field-type="${escapeHtml(type)}" placeholder="${placeholder}" ${req}>${escapeHtml(valStr)}</textarea>` +
+      `</div>`
+    );
+  }
+
+  const htmlType =
+    type === 'password' || type === 'secret'
+      ? 'password'
+      : type === 'url'
+        ? 'url'
+        : type === 'number' || type === 'integer' || type === 'int' || type === 'float'
+          ? 'number'
+          : 'text';
+  const valStr = Array.isArray(defVal) ? defVal.join(', ') : String(defVal);
+  const autoComp = htmlType === 'password' ? 'autocomplete="off"' : '';
+  return (
+    `<div class="form-group">` +
+      `<label for="${inputId}">${escapeHtml(label)}</label>` +
+      `<input type="${htmlType}" id="${inputId}" class="text-input" data-plugin-field="${escapeHtml(name)}" data-field-type="${escapeHtml(type)}" value="${escapeHtml(valStr)}" placeholder="${placeholder}" ${autoComp} ${req} />` +
+    `</div>`
+  );
+}
+
+async function loadPluginTab(tabKey, expectedSeq = ++adminLoadSeq) {
+  const tab = getPluginTabByKey(tabKey);
+  if (!tab) return;
+  if (!tab.endpoint) {
+    state.pluginTabData[tab.id] = { items: [], error: '该插件未声明 API endpoint' };
+    renderPluginTab(tab);
+    return;
+  }
+  try {
+    const res = await apiFetch(tab.endpoint);
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== tab.tabKey) return;
+    state.pluginTabData[tab.id] = {
+      items: extractPluginListItems(res, tab),
+      error: null,
+    };
+  } catch (err) {
+    if (expectedSeq !== adminLoadSeq || state.adminTab !== tab.tabKey) return;
+    state.pluginTabData[tab.id] = {
+      items: [],
+      error: err.message || '加载插件数据失败',
+    };
+  }
+  renderPluginTab(tab);
+}
+
+function renderPluginTab(tab) {
+  const container = document.getElementById('admin-content');
+  if (!container) return;
+
+  const store = state.pluginTabData[tab.id] || { items: [], error: null };
+  const items = Array.isArray(store.items) ? store.items : [];
+  const fields = Array.isArray(tab.fields) ? tab.fields : [];
+
+  const allowTest =
+    tab.supports_test !== false &&
+    (Boolean(tab.test_endpoint) || !tab.actions || tab.actions.includes('test'));
+  const allowDelete =
+    tab.supports_delete !== false && (!tab.actions || tab.actions.includes('delete'));
+
+  // Derive table columns cleanly without hardcoding specific plugins
+  let columns = [];
+  if (Array.isArray(tab.columns) && tab.columns.length > 0) {
+    columns = tab.columns.map((c) =>
+      typeof c === 'object' && c !== null
+        ? { key: String(c.key || c.name || ''), label: String(c.label || c.title || c.key || '') }
+        : { key: String(c), label: String(c) }
+    );
+  } else {
+    const seen = new Set();
+    const addCol = (key, label) => {
+      if (!key || seen.has(key) || /secret|password|token/i.test(key)) return;
+      seen.add(key);
+      columns.push({ key, label: label || key });
+    };
+    if (tab.id_field) addCol(tab.id_field, 'ID');
+    for (const f of fields) {
+      addCol(f.name, f.label || f.name);
+    }
+    if (items.length > 0 && typeof items[0] === 'object' && items[0] !== null) {
+      for (const key of Object.keys(items[0])) {
+        if (columns.length >= 7) break;
+        addCol(key, key);
+      }
+    }
+    if (columns.length === 0) {
+      columns.push({ key: 'id', label: 'ID' });
+    }
+  }
+
+  const thCells = columns.map((c) => `<th>${escapeHtml(c.label)}</th>`).join('') + '<th>操作</th>';
+  const rowsHtml = items.length
+    ? items
+        .map((item) => {
+          const itemId = extractPluginItemId(item, tab);
+          const tds = columns
+            .map((c) => `<td>${formatPluginCellValue(c.key, item?.[c.key])}</td>`)
+            .join('');
+          const actionBtns = [];
+          if (allowTest && itemId) {
+            actionBtns.push(
+              `<button type="button" class="btn btn-secondary btn-xs" data-action="plugin-test-item" data-tab-id="${escapeHtml(tab.id)}" data-item-id="${escapeHtml(itemId)}">▶ 测试</button>`
+            );
+          }
+          if (allowDelete && itemId) {
+            actionBtns.push(
+              `<button type="button" class="btn btn-danger-ghost btn-xs" data-action="plugin-delete-item" data-tab-id="${escapeHtml(tab.id)}" data-item-id="${escapeHtml(itemId)}">删除</button>`
+            );
+          }
+          return `<tr>${tds}<td><div class="btn-row">${actionBtns.join('') || '<span class="muted-text">—</span>'}</div></td></tr>`;
+        })
+        .join('')
+    : `<tr><td colspan="${columns.length + 1}" class="muted-text">暂无记录，可通过上方表单新增。</td></tr>`;
+
+  const formCardHtml =
+    fields.length > 0
+      ? `<div class="panel-card">` +
+          `<div class="panel-header">` +
+            `<h3 class="panel-title">➕ 新增 ${escapeHtml(tab.title)}</h3>` +
+            `<span class="mono-chip">${escapeHtml(tab.endpoint)}</span>` +
+          `</div>` +
+          `<form id="form-plugin-create" class="panel-body" data-plugin-tab-id="${escapeHtml(tab.id)}">` +
+            `<div class="form-grid-2">${fields.map((f, idx) => renderPluginFormFieldHtml(f, idx)).join('')}</div>` +
+            `<div class="btn-row" style="margin-top:8px">` +
+              `<button type="submit" class="btn btn-primary btn-sm">创建并保存</button>` +
+            `</div>` +
+          `</form>` +
+        `</div>`
+      : '';
+
+  container.innerHTML =
+    (store.error ? renderRbacNotice(store.error) : '') +
+    formCardHtml +
+    `<div class="panel-card">` +
+      `<div class="panel-header">` +
+        `<h3 class="panel-title">${escapeHtml(tab.icon)} ${escapeHtml(tab.title)}列表 (${items.length})</h3>` +
+        `<span class="badge badge-indigo">Plugin: ${escapeHtml(tab.plugin)}</span>` +
+      `</div>` +
+      `<div class="table-scroll">` +
+        `<table class="data-table">` +
+          `<thead><tr>${thCells}</tr></thead>` +
+          `<tbody>${rowsHtml}</tbody>` +
+        `</table>` +
+      `</div>` +
+    `</div>`;
+
+  const createForm = document.getElementById('form-plugin-create');
+  if (createForm) {
+    createForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      await handlePluginCreateSubmit(tab, createForm);
+    });
+  }
+}
+
+async function handlePluginCreateSubmit(tab, formEl) {
+  const body = {};
+  const fields = Array.isArray(tab.fields) ? tab.fields : [];
+  for (const field of fields) {
+    const name = String(field?.name || '');
+    if (!name) continue;
+    const el = formEl.querySelector(`[data-plugin-field="${CSS.escape(name)}"]`);
+    if (!el) continue;
+    const type = String(el.dataset.fieldType || field.type || 'text').toLowerCase();
+    if (type === 'boolean' || type === 'checkbox' || type === 'bool') {
+      body[name] = Boolean(el.checked);
+    } else if (type === 'number' || type === 'integer' || type === 'int' || type === 'float') {
+      const raw = String(el.value || '').trim();
+      if (raw !== '') body[name] = Number(raw);
+    } else if (type === 'array' || type === 'list' || type === 'tags' || type === 'csv' || type === 'multiselect') {
+      const raw = String(el.value || '').trim();
+      body[name] = raw
+        ? raw.split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+    } else if (type === 'json') {
+      const raw = String(el.value || '').trim();
+      if (raw) {
+        try {
+          body[name] = JSON.parse(raw);
+        } catch {
+          showToast(`字段「${field.label || name}」必须是合法 JSON`, 'warning');
+          return;
+        }
+      }
+    } else {
+      const raw = String(el.value || '').trim();
+      if (raw !== '' || field.required) {
+        body[name] = raw;
+      }
+    }
+  }
+
+  try {
+    await apiFetch(tab.endpoint, { method: 'POST', body });
+    showToast(`${tab.title}已创建`, 'success');
+    await loadPluginTab(tab.tabKey);
+  } catch (err) {
+    showToast(`创建失败: ${err.message}`, 'error', 5000);
+  }
+}
+
+async function handlePluginTestItem(tabId, itemId) {
+  const tab = getPluginTabByKey(tabId);
+  if (!tab || !itemId) return;
+  const base = tab.endpoint.replace(/\/$/, '');
+  let url = `${base}/${encodeURIComponent(itemId)}/test`;
+  let body;
+  if (tab.test_endpoint) {
+    if (/\{[^}]+\}/.test(tab.test_endpoint)) {
+      url = tab.test_endpoint.replace(/\{[^}]+\}/g, encodeURIComponent(itemId));
+    } else {
+      url = tab.test_endpoint;
+      body = { id: itemId };
+      if (tab.id_field) body[tab.id_field] = itemId;
+    }
+  }
+  showToast(`正在测试「${itemId}」...`, 'info');
+  try {
+    const res = await apiFetch(url, { method: 'POST', body });
+    const ok = res?.delivered !== false && res?.ok !== false && res?.success !== false;
+    const summary = res?.message || res?.detail || (res?.status_code ? `HTTP ${res.status_code}` : '已发送');
+    showToast(`测试结果 (${itemId}): ${summary}`, ok ? 'success' : 'warning', 4500);
+    await loadPluginTab(tab.tabKey);
+  } catch (err) {
+    showToast(`测试触发失败: ${err.message}`, 'error', 5000);
+  }
+}
+
+async function handlePluginDeleteItem(tabId, itemId) {
+  const tab = getPluginTabByKey(tabId);
+  if (!tab || !itemId) return;
+  if (!window.confirm(`确定删除 ${tab.title}「${itemId}」吗？`)) return;
+  const base = tab.endpoint.replace(/\/$/, '');
+  const url = tab.delete_endpoint && /\{[^}]+\}/.test(tab.delete_endpoint)
+    ? tab.delete_endpoint.replace(/\{[^}]+\}/g, encodeURIComponent(itemId))
+    : `${base}/${encodeURIComponent(itemId)}`;
+  try {
+    await apiFetch(url, { method: 'DELETE' });
+    showToast(`已删除「${itemId}」`, 'success');
+    await loadPluginTab(tab.tabKey);
+  } catch (err) {
+    showToast(`删除失败: ${err.message}`, 'error');
+  }
+}
+
 /* ============================================================================
  * Modal Helpers & Event Wiring
  * ============================================================================ */
 
 function openModal(id) {
+  if (id === 'modal-auth') {
+    const rawEl = document.getElementById('raw-token-input');
+    const visBtn = document.getElementById('btn-toggle-token-vis');
+    if (rawEl) rawEl.type = 'password';
+    if (visBtn) visBtn.textContent = '显示';
+  }
   document.getElementById(id)?.classList.remove('hidden');
 }
 
@@ -3551,21 +4425,34 @@ function wireGlobalEventHandlers() {
     }
   });
 
+  document.getElementById('btn-toggle-token-vis')?.addEventListener('click', () => {
+    const rawEl = document.getElementById('raw-token-input');
+    const btn = document.getElementById('btn-toggle-token-vis');
+    if (!rawEl || !btn) return;
+    const isHidden = rawEl.type === 'password';
+    rawEl.type = isHidden ? 'text' : 'password';
+    btn.textContent = isHidden ? '隐藏' : '显示';
+  });
+
   document.getElementById('form-token-login')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const token = document.getElementById('raw-token-input')?.value.trim() || '';
+    const rawEl = document.getElementById('raw-token-input');
+    const token = rawEl?.value.trim() || '';
+    if (!token) {
+      await handleLogout();
+      closeModal('modal-auth');
+      return;
+    }
     setStoredToken(token);
-    showToast(token ? '已保存凭证并刷新身份' : '已清除凭证', 'success');
+    if (rawEl) rawEl.type = 'password';
+    clearUserSessionData();
+    showToast('已保存凭证并刷新身份', 'success');
     closeModal('modal-auth');
     await refreshAllAfterAuthChange();
   });
 
   document.getElementById('btn-logout-token')?.addEventListener('click', async () => {
-    setStoredToken('');
-    const rawEl = document.getElementById('raw-token-input');
-    if (rawEl) rawEl.value = '';
-    showToast('已清除本地凭证', 'info');
-    await refreshAllAfterAuthChange();
+    await handleLogout();
   });
 
   // Close modals via [data-close-modal], backdrop click, or Escape
@@ -3750,9 +4637,12 @@ function wireGlobalEventHandlers() {
     chatInput.style.height = `${Math.min(160, Math.max(44, chatInput.scrollHeight))}px`;
   });
 
-  // Admin Console Tab Switcher & Refresh
-  document.querySelectorAll('.admin-tab-btn').forEach((btn) => {
-    btn.addEventListener('click', () => switchAdminTab(btn.dataset.adminTab));
+  // Admin Console Tab Switcher (delegated to support dynamic plugin tabs) & Refresh
+  document.querySelector('.admin-tab-list')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.admin-tab-btn');
+    if (btn && btn.dataset.adminTab) {
+      switchAdminTab(btn.dataset.adminTab);
+    }
   });
   document.getElementById('btn-admin-refresh')?.addEventListener('click', loadCurrentAdminTab);
 
@@ -3766,8 +4656,9 @@ function wireGlobalEventHandlers() {
       case 'demo-login': {
         e.stopPropagation();
         const username = target.dataset.username;
-        const password = target.dataset.password;
         if (!username) return;
+        const acct = (state.demoAccounts?.accounts || []).find((a) => a.username === username);
+        const password = acct?.password || '';
         try {
           await loginWithPassword(username, password);
         } catch (err) {
@@ -3837,7 +4728,10 @@ function wireGlobalEventHandlers() {
       case 'resolve-approval': {
         const aid = target.dataset.aid;
         const approved = target.dataset.approved === 'true';
-        const noteInput = document.querySelector(`input[data-approval-note="${CSS.escape(aid)}"]`);
+        const localContainer = target.closest('.inline-gov-controls, .approval-card, .card-sub');
+        const noteInput =
+          localContainer?.querySelector(`input[data-approval-note="${CSS.escape(aid)}"]`) ||
+          localContainer?.querySelector('input[data-approval-note]');
         await resolveApprovalAction(aid, approved, noteInput?.value || state.approvalNotes[aid] || '');
         break;
       }
@@ -3958,6 +4852,16 @@ function wireGlobalEventHandlers() {
         break;
       }
 
+      case 'plugin-test-item': {
+        await handlePluginTestItem(target.dataset.tabId, target.dataset.itemId);
+        break;
+      }
+
+      case 'plugin-delete-item': {
+        await handlePluginDeleteItem(target.dataset.tabId, target.dataset.itemId);
+        break;
+      }
+
       default:
         break;
     }
@@ -4012,6 +4916,7 @@ async function bootstrap() {
 
   await loadAuthMe();
   await Promise.allSettled([
+    loadUiManifest(),
     loadProjects(),
     loadSessions(),
     refreshPendingApprovalsBadge(),
