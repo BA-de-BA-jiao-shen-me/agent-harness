@@ -1,13 +1,43 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light" data-theme-pref="system" data-style="obsidian">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#2563eb" />
+  <meta name="theme-color" content="#f4f6fb" />
   <meta name="description" content="PyHarness Enterprise AI Agent Workbench &amp; Governance Control Plane" />
   <title>PyHarness Enterprise — 智能体对话工作台 &amp; 企业管理台</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%233b82f6'/%3E%3Cstop offset='100%25' stop-color='%236366f1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='%230b1120'/%3E%3Crect x='4' y='4' width='56' height='56' rx='13' fill='url(%23g)' fill-opacity='0.22' stroke='url(%23g)' stroke-width='2.5'/%3E%3Cpath d='M19 46V18h14c7 0 11 4 11 10s-4 10-11 10h-6v8h-8zm8-15h6c3 0 5-1.4 5-3.5S36 24 33 24h-6v7z' fill='%23f8fafc'/%3E%3Ccircle cx='45' cy='44' r='4.2' fill='%2338bdf8'/%3E%3C/svg%3E" />
+  <!-- Zero-Flash Theme & 5-Skin Synchronous Bootstrap (Offline / Zero-CDN) -->
+  <script>
+    (function () {
+      var validThemes = { light: 1, dark: 1, system: 1 };
+      var validStyles = { obsidian: 1, dopamine: 1, ink: 1, editorial: 1, 'control-room': 1 };
+      var qTheme = '';
+      var qStyle = '';
+      try {
+        var params = new URLSearchParams(window.location.search);
+        qTheme = (params.get('theme') || '').toLowerCase();
+        qStyle = (params.get('style') || '').toLowerCase();
+      } catch (e) {}
+      var storedTheme = 'system';
+      var storedStyle = 'obsidian';
+      try {
+        storedTheme = (localStorage.getItem('pyharness_theme') || 'system').toLowerCase();
+        storedStyle = (localStorage.getItem('pyharness_style') || 'obsidian').toLowerCase();
+      } catch (e) {}
+      var pref = validThemes[qTheme] ? qTheme : (validThemes[storedTheme] ? storedTheme : 'system');
+      var style = validStyles[qStyle] ? qStyle : (validStyles[storedStyle] ? storedStyle : 'obsidian');
+      var resolved = pref === 'system'
+        ? (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        : pref;
+      var root = document.documentElement;
+      root.dataset.theme = resolved;
+      root.dataset.themePref = pref;
+      root.dataset.style = style;
+      root.style.colorScheme = resolved;
+    })();
+  </script>
   <link rel="stylesheet" href="/ui/styles.css" />
 </head>
 <body>
@@ -16,49 +46,184 @@
     <header class="global-header">
       <div class="header-left">
         <button type="button" id="btn-toggle-sidebar" class="icon-btn mobile-only" title="切换会话侧边栏" aria-label="切换侧边栏">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <svg class="ui-ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <line x1="3" y1="6" x2="21" y2="6" />
             <line x1="3" y1="12" x2="21" y2="12" />
             <line x1="3" y1="18" x2="21" y2="18" />
           </svg>
         </button>
+
         <div class="brand-lockup">
-          <svg class="brand-logo" width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
-            <defs>
-              <linearGradient id="phGrad" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#3b82f6" />
-                <stop offset="100%" stop-color="#6366f1" />
-              </linearGradient>
-            </defs>
-            <rect width="64" height="64" rx="16" fill="#0f172a" />
-            <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#phGrad)" fill-opacity="0.2" stroke="url(#phGrad)" stroke-width="3" />
-            <path d="M19 46V18h14c7 0 11 4 11 10s-4 10-11 10h-6v8h-8zm8-15h6c3 0 5-1.4 5-3.5S36 24 33 24h-6v7z" fill="#f8fafc" />
-            <circle cx="45" cy="44" r="4.5" fill="#38bdf8" />
-          </svg>
+          <div class="brand-mark-wrap">
+            <svg class="brand-logo" width="28" height="28" viewBox="0 0 64 64" aria-hidden="true">
+              <defs>
+                <linearGradient id="phGrad" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#3b82f6" />
+                  <stop offset="100%" stop-color="#6366f1" />
+                </linearGradient>
+              </defs>
+              <rect width="64" height="64" rx="16" fill="#0f172a" />
+              <rect x="3" y="3" width="58" height="58" rx="14" fill="url(#phGrad)" fill-opacity="0.22" stroke="url(#phGrad)" stroke-width="3" />
+              <path d="M19 46V18h14c7 0 11 4 11 10s-4 10-11 10h-6v8h-8zm8-15h6c3 0 5-1.4 5-3.5S36 24 33 24h-6v7z" fill="#f8fafc" />
+              <circle cx="45" cy="44" r="4.5" fill="#38bdf8" />
+            </svg>
+            <span id="agent-orb-mini" class="agent-orb agent-orb-mini" data-orb-state="idle" title="智能体实时状态：就绪待命" aria-label="智能体实时状态">
+              <span class="orb-halo"></span>
+              <span class="orb-core"></span>
+              <span class="orb-specular"></span>
+            </span>
+          </div>
           <div class="brand-text">
             <span class="brand-name">PyHarness</span>
             <span id="header-version-badge" class="badge badge-indigo">v0.6.0</span>
           </div>
-          <span id="header-mode-pill" class="badge badge-slate hide-sm" title="当前运行时模式">enterprise</span>
+          <span id="header-mode-pill" class="badge badge-slate hide-xl" title="当前运行时模式">enterprise</span>
         </div>
       </div>
 
-      <nav class="mode-switcher" aria-label="主工作台切换">
-        <button type="button" id="nav-mode-chat" class="mode-btn active" data-mode="chat">
-          <span class="mode-icon" aria-hidden="true">💬</span>
-          <span>对话工作台</span>
+      <div class="header-center">
+        <nav class="mode-switcher" aria-label="主工作台切换">
+          <button type="button" id="nav-mode-chat" class="mode-btn active" data-mode="chat">
+            <svg class="ui-ico mode-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
+            </svg>
+            <span>对话工作台</span>
+          </button>
+          <button type="button" id="nav-mode-admin" class="mode-btn" data-mode="admin">
+            <svg class="ui-ico mode-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <path d="m9 12 2 2 4-4" />
+            </svg>
+            <span>企业管理台</span>
+            <span id="header-approval-badge" class="count-pill pill-amber hidden" title="待审批事项">0</span>
+          </button>
+        </nav>
+
+        <button type="button" id="btn-open-cmdk" class="cmdk-trigger hide-md" title="打开全局命令面板 (Ctrl+K / ⌘K)" aria-label="搜索或跳转">
+          <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <span class="cmdk-trigger-text">搜索或跳转</span>
+          <kbd class="cmdk-kbd">⌘K</kbd>
         </button>
-        <button type="button" id="nav-mode-admin" class="mode-btn" data-mode="admin">
-          <span class="mode-icon" aria-hidden="true">🛠️</span>
-          <span>企业管理台</span>
-          <span id="header-approval-badge" class="count-pill pill-amber hidden" title="待审批事项">0</span>
-        </button>
-      </nav>
+      </div>
 
       <div class="header-right">
+        <!-- 3-State Theme Switcher -->
+        <div id="theme-switcher" class="theme-switcher" role="group" aria-label="明暗主题切换">
+          <button type="button" class="theme-seg-btn" data-theme-choice="light" title="浅色模式" aria-label="浅色模式">
+            <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2" />
+              <path d="M12 20v2" />
+              <path d="m4.93 4.93 1.41 1.41" />
+              <path d="m17.66 17.66 1.41 1.41" />
+              <path d="M2 12h2" />
+              <path d="M20 12h2" />
+              <path d="m6.34 17.66-1.41 1.41" />
+              <path d="m19.07 4.93-1.41 1.41" />
+            </svg>
+          </button>
+          <button type="button" class="theme-seg-btn" data-theme-choice="dark" title="深色模式" aria-label="深色模式">
+            <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+          </button>
+          <button type="button" class="theme-seg-btn" data-theme-choice="system" title="跟随系统" aria-label="跟随系统">
+            <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="14" rx="2" />
+              <line x1="8" y1="21" x2="16" y2="21" />
+              <line x1="12" y1="17" x2="12" y2="21" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- StyleKit 5-Skin Switcher -->
+        <div id="style-picker-wrap" class="style-picker-wrap">
+          <button type="button" id="btn-style-picker" class="style-picker-btn" aria-haspopup="true" aria-expanded="false" title="切换 5 套内置高定皮肤">
+            <span id="style-picker-dots" class="swatch-dots" aria-hidden="true">
+              <span class="swatch-dot" style="background:#2563eb"></span>
+              <span class="swatch-dot" style="background:#6366f1"></span>
+              <span class="swatch-dot" style="background:#0f172a"></span>
+            </span>
+            <span id="style-picker-label" class="style-picker-label hide-lg">黑曜磨砂</span>
+            <svg class="ui-ico style-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+
+          <div id="style-picker-popover" class="style-popover hidden" role="menu" aria-label="选择界面皮肤">
+            <div class="style-popover-head">
+              <span>界面风格皮肤</span>
+              <span class="muted-text">5 套离线高定</span>
+            </div>
+            <button type="button" class="style-option" data-style-choice="obsidian" role="menuitem">
+              <span class="swatch-dots" aria-hidden="true">
+                <span class="swatch-dot" style="background:#f4f6fb"></span>
+                <span class="swatch-dot" style="background:#4f46e5"></span>
+                <span class="swatch-dot" style="background:#09090b"></span>
+              </span>
+              <span class="style-option-meta">
+                <span class="style-option-name">黑曜磨砂</span>
+                <span class="style-option-sub">Linear × Liquid Glass</span>
+              </span>
+              <span class="style-option-check" aria-hidden="true">✓</span>
+            </button>
+            <button type="button" class="style-option" data-style-choice="dopamine" role="menuitem">
+              <span class="swatch-dots" aria-hidden="true">
+                <span class="swatch-dot" style="background:#f9d6b8"></span>
+                <span class="swatch-dot" style="background:#b8dcff"></span>
+                <span class="swatch-dot" style="background:#18181b"></span>
+              </span>
+              <span class="style-option-meta">
+                <span class="style-option-name">多巴胺磨砂</span>
+                <span class="style-option-sub">柔光糖果 × 极简黑胶囊</span>
+              </span>
+              <span class="style-option-check" aria-hidden="true">✓</span>
+            </button>
+            <button type="button" class="style-option" data-style-choice="ink" role="menuitem">
+              <span class="swatch-dots" aria-hidden="true">
+                <span class="swatch-dot" style="background:#f4efe6"></span>
+                <span class="swatch-dot" style="background:#b83b2a"></span>
+                <span class="swatch-dot" style="background:#3f5e5a"></span>
+              </span>
+              <span class="style-option-meta">
+                <span class="style-option-name">中国水墨</span>
+                <span class="style-option-sub">宣纸墨韵 × 朱砂印</span>
+              </span>
+              <span class="style-option-check" aria-hidden="true">✓</span>
+            </button>
+            <button type="button" class="style-option" data-style-choice="editorial" role="menuitem">
+              <span class="swatch-dots" aria-hidden="true">
+                <span class="swatch-dot" style="background:#faf8f5"></span>
+                <span class="swatch-dot" style="background:#c2593f"></span>
+                <span class="swatch-dot" style="background:#2d6a4f"></span>
+              </span>
+              <span class="style-option-meta">
+                <span class="style-option-name">暖纸杂志</span>
+                <span class="style-option-sub">Warm Paper × Editorial</span>
+              </span>
+              <span class="style-option-check" aria-hidden="true">✓</span>
+            </button>
+            <button type="button" class="style-option" data-style-choice="control-room" role="menuitem">
+              <span class="swatch-dots" aria-hidden="true">
+                <span class="swatch-dot" style="background:#050811"></span>
+                <span class="swatch-dot" style="background:#06b6d4"></span>
+                <span class="swatch-dot" style="background:#8b5cf6"></span>
+              </span>
+              <span class="style-option-meta">
+                <span class="style-option-name">极客驾驶舱</span>
+                <span class="style-option-sub">Dot-Grid × Cyber Telemetry</span>
+              </span>
+              <span class="style-option-check" aria-hidden="true">✓</span>
+            </button>
+          </div>
+        </div>
+
         <div id="user-badge" class="user-badge" title="当前登录身份">
           <div id="user-avatar" class="user-avatar">A</div>
-          <div class="user-meta hide-md">
+          <div class="user-meta hide-xl">
             <div class="user-line">
               <span id="user-id-label" class="user-id">anonymous</span>
               <span id="user-tenant-label" class="user-tenant">default</span>
@@ -66,8 +231,15 @@
             <div id="user-roles-label" class="user-roles">member</div>
           </div>
         </div>
+
         <button type="button" id="btn-open-auth" class="btn btn-secondary btn-sm">
-          登录 / 切换账号
+          <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+          </svg>
+          <span class="hide-sm">登录 / 切换账号</span>
         </button>
       </div>
     </header>
@@ -78,7 +250,10 @@
       <aside id="chat-sidebar" class="chat-sidebar">
         <div class="sidebar-top">
           <button type="button" id="btn-new-chat" class="btn btn-primary btn-block">
-            <span>＋</span>
+            <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
             <span>新建对话</span>
           </button>
 
@@ -86,11 +261,17 @@
             <select id="project-filter" class="select-input" aria-label="按项目筛选">
               <option value="">全部项目</option>
             </select>
-            <button type="button" id="btn-new-project" class="btn btn-ghost btn-sm" title="新建项目">＋ 项目</button>
+            <button type="button" id="btn-new-project" class="btn btn-ghost btn-sm" title="新建项目">
+              <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="12" y1="5" x2="12" y2="19" />
+                <line x1="5" y1="12" x2="19" y2="12" />
+              </svg>
+              <span>项目</span>
+            </button>
           </div>
 
           <div class="search-wrap">
-            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="11" cy="11" r="8" />
               <line x1="21" y1="21" x2="16.65" y2="16.65" />
             </svg>
@@ -100,7 +281,7 @@
 
         <div class="sidebar-section-label">
           <span>会话列表</span>
-          <span id="session-count-label" class="muted-text">0</span>
+          <span id="session-count-label" class="muted-text tabular-nums">0</span>
         </div>
 
         <div id="session-list" class="session-list" role="list"></div>
@@ -124,7 +305,15 @@
               <select id="branch-select" class="select-input select-sm" title="切换会话树分支">
                 <option value="main">main</option>
               </select>
-              <button type="button" id="btn-toggle-branch-input" class="btn btn-ghost btn-xs" title="创建零拷贝分支">＋ 分支</button>
+              <button type="button" id="btn-toggle-branch-input" class="btn btn-ghost btn-xs" title="创建零拷贝分支">
+                <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="6" y1="3" x2="6" y2="15" />
+                  <circle cx="18" cy="6" r="3" />
+                  <circle cx="6" cy="18" r="3" />
+                  <path d="M18 9a9 9 0 0 1-9 9" />
+                </svg>
+                <span>新分支</span>
+              </button>
               <div id="branch-create-popover" class="branch-popover hidden">
                 <input type="text" id="new-branch-name" class="text-input input-xs" placeholder="分支名如 exp-1" />
                 <button type="button" id="btn-create-branch-confirm" class="btn btn-primary btn-xs">创建</button>
@@ -133,15 +322,33 @@
             </div>
 
             <button type="button" id="btn-fork-session" class="btn btn-ghost btn-xs" title="克隆当前会话为新轨迹">
-              Fork
+              <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="18" r="3" />
+                <circle cx="6" cy="6" r="3" />
+                <circle cx="18" cy="6" r="3" />
+                <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+                <path d="M12 12v3" />
+              </svg>
+              <span>Fork</span>
             </button>
             <button type="button" id="btn-reconnect-stream" class="btn btn-ghost btn-xs" title="从 last_seq 断线重连 SSE">
-              断线重连
+              <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="22 4 12 14.01 9 11.01" />
+              </svg>
+              <span>断线重连</span>
             </button>
             <button type="button" id="btn-verify-audit" class="btn btn-ghost btn-xs" title="验证 SHA-256 防篡改审计哈希链">
-              审计验签
+              <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                <path d="m9 12 2 2 4-4" />
+              </svg>
+              <span>审计验签</span>
             </button>
             <button type="button" id="btn-toggle-drawer" class="btn btn-secondary btn-xs" title="展开/收起实时事件瀑布抽屉">
+              <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+              </svg>
               <span>事件抽屉</span>
               <span id="drawer-event-count" class="count-pill pill-indigo">0</span>
             </button>
@@ -150,7 +357,12 @@
 
         <!-- Staged Session Files Bar -->
         <div id="staged-files-bar" class="staged-files-bar hidden">
-          <span class="staged-label">📎 会话工作区文件:</span>
+          <span class="staged-label">
+            <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+            <span>会话工作区文件:</span>
+          </span>
           <div id="staged-files-list" class="staged-files-list"></div>
         </div>
 
@@ -159,46 +371,65 @@
 
         <!-- Bottom Composer Dock -->
         <div class="chat-composer-dock">
-          <div class="composer-card">
-            <div class="composer-top-bar">
-              <div class="composer-tools">
-                <input
-                  type="file"
-                  id="chat-file-input"
-                  class="hidden"
-                  accept=".md,.markdown,.txt,.log,.csv,.json,.docx,.xlsx,.pdf"
-                />
-                <button type="button" id="btn-attach-file" class="btn btn-ghost btn-xs" title="上传文件到当前会话沙箱工作区">
-                  📎 上传文件
-                </button>
-                <label class="checkbox-inline" title="上传会话文件时同时切分索引到企业 RAG 知识库">
-                  <input type="checkbox" id="chk-file-rag" />
-                  <span>同步入库 RAG</span>
-                </label>
+          <div id="composer-card" class="composer-card">
+            <div class="composer-inner">
+              <div class="composer-top-bar">
+                <div class="composer-tools">
+                  <input
+                    type="file"
+                    id="chat-file-input"
+                    class="hidden"
+                    accept=".md,.markdown,.txt,.log,.csv,.json,.docx,.xlsx,.pdf"
+                  />
+                  <button type="button" id="btn-attach-file" class="btn btn-ghost btn-xs" title="上传文件到当前会话沙箱工作区">
+                    <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                    </svg>
+                    <span>上传文件</span>
+                  </button>
+                  <label class="checkbox-inline" title="上传会话文件时同时切分索引到企业 RAG 知识库">
+                    <input type="checkbox" id="chk-file-rag" />
+                    <span>同步入库 RAG</span>
+                  </label>
+                </div>
+                <div id="composer-status" class="composer-status">就绪 · Enter 发送 · Shift+Enter 换行</div>
               </div>
-              <div id="composer-status" class="composer-status">就绪 · Enter 发送 · Shift+Enter 换行</div>
-            </div>
 
-            <div class="composer-input-row">
-              <textarea
-                id="chat-input"
-                class="composer-textarea"
-                rows="2"
-                placeholder="输入问题或指令...（任务运行中可发送 ⚡ 纠偏 或 📥 追加）"
-              ></textarea>
-              <div class="composer-buttons">
-                <button type="button" id="btn-send" class="btn btn-primary">
-                  发送
-                </button>
-                <button type="button" id="btn-steer" class="btn btn-amber hidden" title="立即向运行中的 Agent 注入高优先级纠偏指令">
-                  ⚡ 纠偏 (Steer)
-                </button>
-                <button type="button" id="btn-followup" class="btn btn-cyan hidden" title="排入队尾，待当前轮次完成后自动执行">
-                  📥 追加 (Follow-up)
-                </button>
-                <button type="button" id="btn-cancel" class="btn btn-danger hidden" title="立即中断当前执行轮次">
-                  ⏹ 停止
-                </button>
+              <div class="composer-input-row">
+                <textarea
+                  id="chat-input"
+                  class="composer-textarea"
+                  rows="2"
+                  placeholder="输入问题或指令...（任务运行中可发送纠偏指令或追加排队）"
+                ></textarea>
+                <div class="composer-buttons">
+                  <button type="button" id="btn-send" class="btn btn-primary">
+                    <span>发送</span>
+                    <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <line x1="22" y1="2" x2="11" y2="13" />
+                      <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                    </svg>
+                  </button>
+                  <button type="button" id="btn-steer" class="btn btn-amber hidden" title="立即向运行中的 Agent 注入高优先级纠偏指令">
+                    <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                    </svg>
+                    <span>纠偏 (Steer)</span>
+                  </button>
+                  <button type="button" id="btn-followup" class="btn btn-cyan hidden" title="排入队尾，待当前轮次完成后自动执行">
+                    <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+                      <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+                    </svg>
+                    <span>追加 (Follow-up)</span>
+                  </button>
+                  <button type="button" id="btn-cancel" class="btn btn-danger hidden" title="立即中断当前执行轮次">
+                    <svg class="ui-ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="6" y="6" width="12" height="12" rx="2" />
+                    </svg>
+                    <span>停止</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -215,7 +446,12 @@
           </div>
           <div class="drawer-header-actions">
             <button type="button" id="btn-clear-events" class="btn btn-ghost btn-xs">清空</button>
-            <button type="button" id="btn-close-drawer" class="icon-btn" title="收起抽屉" aria-label="收起抽屉">✕</button>
+            <button type="button" id="btn-close-drawer" class="icon-btn" title="收起抽屉" aria-label="收起抽屉">
+              <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
           </div>
         </div>
 
@@ -223,15 +459,15 @@
           <div class="telemetry-grid">
             <div class="tele-item">
               <span class="tele-label">Prompt / Comp</span>
-              <span id="tele-tokens" class="tele-value">0 / 0</span>
+              <span id="tele-tokens" class="tele-value tabular-nums">0 / 0</span>
             </div>
             <div class="tele-item">
               <span class="tele-label">Prefix Cache</span>
-              <span id="tele-cache" class="tele-value text-emerald">0 (0%)</span>
+              <span id="tele-cache" class="tele-value text-emerald tabular-nums">0 (0%)</span>
             </div>
             <div class="tele-item">
               <span class="tele-label">Est. Cost</span>
-              <span id="tele-cost" class="tele-value">$0.0000</span>
+              <span id="tele-cost" class="tele-value tabular-nums">$0.0000</span>
             </div>
             <div class="tele-item">
               <span class="tele-label">Audit Chain</span>
@@ -256,34 +492,69 @@
 
         <nav class="admin-tab-list" aria-label="管理台功能分区">
           <button type="button" class="admin-tab-btn active" data-admin-tab="overview">
-            <span class="tab-ico">📈</span>
+            <span class="tab-ico" aria-hidden="true">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 3v18h18" />
+                <path d="m19 9-5 5-4-4-3 3" />
+              </svg>
+            </span>
             <span class="tab-label">运行总览 &amp; FinOps</span>
           </button>
           <button type="button" class="admin-tab-btn" data-admin-tab="rag">
-            <span class="tab-ico">📚</span>
+            <span class="tab-ico" aria-hidden="true">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+              </svg>
+            </span>
             <span class="tab-label">知识库管理</span>
             <span id="tab-badge-rag" class="count-pill pill-slate hidden">0</span>
           </button>
           <button type="button" class="admin-tab-btn" data-admin-tab="skills">
-            <span class="tab-ico">🧩</span>
+            <span class="tab-ico" aria-hidden="true">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z" />
+              </svg>
+            </span>
             <span class="tab-label">Skill 生命周期</span>
             <span id="tab-badge-skills" class="count-pill pill-slate hidden">0</span>
           </button>
           <button type="button" class="admin-tab-btn" data-admin-tab="mcp">
-            <span class="tab-ico">🔌</span>
+            <span class="tab-ico" aria-hidden="true">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22v-5" />
+                <path d="M9 8V2" />
+                <path d="M15 8V2" />
+                <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+              </svg>
+            </span>
             <span class="tab-label">MCP 与工具目录</span>
           </button>
           <button type="button" class="admin-tab-btn" data-admin-tab="governance">
-            <span class="tab-ico">🛡️</span>
+            <span class="tab-ico" aria-hidden="true">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                <path d="m9 12 2 2 4-4" />
+              </svg>
+            </span>
             <span class="tab-label">安全治理中心</span>
             <span id="tab-badge-approvals" class="count-pill pill-amber hidden">0</span>
           </button>
           <button type="button" class="admin-tab-btn" data-admin-tab="memories">
-            <span class="tab-ico">🧠</span>
+            <span class="tab-ico" aria-hidden="true">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z" />
+                <path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z" />
+              </svg>
+            </span>
             <span class="tab-label">长期记忆管理</span>
           </button>
           <button type="button" class="admin-tab-btn" data-admin-tab="scheduler">
-            <span class="tab-ico">⏱️</span>
+            <span class="tab-ico" aria-hidden="true">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="10" />
+                <polyline points="12 6 12 12 16 14" />
+              </svg>
+            </span>
             <span class="tab-label">定时自治任务</span>
             <span id="tab-badge-tasks" class="count-pill pill-slate hidden">0</span>
           </button>
@@ -293,11 +564,17 @@
         <div class="admin-nav-footer">
           <a href="/metrics" target="_blank" rel="noopener noreferrer" class="external-link-pill">
             <span>Prometheus /metrics</span>
-            <span>↗</span>
+            <svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="7" y1="17" x2="17" y2="7" />
+              <polyline points="7 7 17 7 17 17" />
+            </svg>
           </a>
           <a href="/docs" target="_blank" rel="noopener noreferrer" class="external-link-pill">
             <span>OpenAPI /docs</span>
-            <span>↗</span>
+            <svg class="ui-ico" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="7" y1="17" x2="17" y2="7" />
+              <polyline points="7 7 17 7 17 17" />
+            </svg>
           </a>
         </div>
       </aside>
@@ -310,7 +587,13 @@
           </div>
           <div class="admin-topbar-actions">
             <button type="button" id="btn-admin-refresh" class="btn btn-secondary btn-sm">
-              ↻ 刷新数据
+              <svg class="ui-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                <path d="M16 16h5v5" />
+              </svg>
+              <span>刷新数据</span>
             </button>
           </div>
         </div>
@@ -321,6 +604,36 @@
       </section>
     </main>
 
+    <!-- MODAL: COMMAND PALETTE (⌘K / Ctrl+K) -->
+    <div id="modal-cmdk" class="modal-backdrop cmdk-backdrop hidden" role="dialog" aria-modal="true" aria-label="全局命令面板">
+      <div class="cmdk-card">
+        <div class="cmdk-input-wrap">
+          <svg class="ui-ico cmdk-search-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <input
+            type="text"
+            id="cmdk-input"
+            class="cmdk-input"
+            placeholder="搜索快捷操作、切换 5 套皮肤、预设场景、管理台分区或历史会话..."
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <kbd class="cmdk-kbd">ESC</kbd>
+        </div>
+        <div id="cmdk-results" class="cmdk-results" role="listbox"></div>
+        <div class="cmdk-footer">
+          <div class="cmdk-hints">
+            <span><kbd class="cmdk-kbd">↑↓</kbd> 选择</span>
+            <span><kbd class="cmdk-kbd">↵</kbd> 执行</span>
+            <span><kbd class="cmdk-kbd">ESC</kbd> 关闭</span>
+          </div>
+          <span id="cmdk-count" class="muted-text tabular-nums">0 项</span>
+        </div>
+      </div>
+    </div>
+
     <!-- MODAL: AUTH / ACCOUNT SWITCHER -->
     <div id="modal-auth" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-auth-title">
       <div class="modal-card modal-lg">
@@ -329,14 +642,24 @@
             <h3 id="modal-auth-title" class="modal-title">身份认证 &amp; 企业账号切换</h3>
             <p class="modal-subtitle">支持内置演示账号一键切换、账密登录，或手动注入 Bearer JWT / API-Key</p>
           </div>
-          <button type="button" class="icon-btn" data-close-modal="modal-auth" aria-label="关闭">✕</button>
+          <button type="button" class="icon-btn" data-close-modal="modal-auth" aria-label="关闭">
+            <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
         </div>
         <div class="modal-body">
           <div id="auth-current-summary" class="info-banner"></div>
 
           <div id="demo-accounts-section" class="auth-section">
             <div class="section-head">
-              <h4>⚡ 一键演示账号（含四眼审批 SoD 角色）</h4>
+              <h4 class="heading-with-ico">
+                <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                </svg>
+                <span>一键演示账号（含四眼审批 SoD 角色）</span>
+              </h4>
               <span class="muted-text">点击立即换取 JWT 并刷新工作台权限</span>
             </div>
             <div id="demo-accounts-grid" class="demo-accounts-grid"></div>
@@ -401,7 +724,12 @@
           <div class="btn-row">
             <button type="button" id="btn-copy-artifact" class="btn btn-secondary btn-sm">复制内容</button>
             <button type="button" id="btn-load-more-artifact" class="btn btn-primary btn-sm hidden">加载更多</button>
-            <button type="button" class="icon-btn" data-close-modal="modal-artifact" aria-label="关闭">✕</button>
+            <button type="button" class="icon-btn" data-close-modal="modal-artifact" aria-label="关闭">
+              <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
           </div>
         </div>
         <div class="modal-body">
@@ -415,7 +743,12 @@
       <div class="modal-card modal-sm">
         <div class="modal-header">
           <h3 id="modal-project-title" class="modal-title">新建项目空间</h3>
-          <button type="button" class="icon-btn" data-close-modal="modal-project" aria-label="关闭">✕</button>
+          <button type="button" class="icon-btn" data-close-modal="modal-project" aria-label="关闭">
+            <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
         </div>
         <form id="form-create-project" class="modal-body">
           <div class="form-group">
@@ -439,7 +772,12 @@
       <div class="modal-card modal-sm">
         <div class="modal-header">
           <h3 id="modal-rename-title" class="modal-title">编辑会话属性</h3>
-          <button type="button" class="icon-btn" data-close-modal="modal-rename" aria-label="关闭">✕</button>
+          <button type="button" class="icon-btn" data-close-modal="modal-rename" aria-label="关闭">
+            <svg class="ui-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
         </div>
         <form id="form-rename-session" class="modal-body">
           <input type="hidden" id="rename-session-id" />

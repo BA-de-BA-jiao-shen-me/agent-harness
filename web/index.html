@@ -1,13 +1,118 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light" data-theme-pref="system" data-style="obsidian">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0f172a" />
+    <meta id="meta-theme-color" name="theme-color" content="#f3f5fa" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <title>PyHarness — Enterprise Agent Harness Workbench</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+      }
+      html[data-theme='light'] {
+        background-color: #f3f5fa;
+        color: #0f172a;
+      }
+      html[data-theme='dark'] {
+        background-color: #080a10;
+        color: #f1f5f9;
+      }
+      html[data-theme='light'][data-style='dopamine'] {
+        background-color: #f9ebd7;
+      }
+      html[data-theme='dark'][data-style='dopamine'] {
+        background-color: #0d0b16;
+      }
+      html[data-theme='light'][data-style='ink'] {
+        background-color: #f4efe6;
+      }
+      html[data-theme='dark'][data-style='ink'] {
+        background-color: #111314;
+      }
+      html[data-theme='light'][data-style='editorial'] {
+        background-color: #faf8f5;
+      }
+      html[data-theme='dark'][data-style='editorial'] {
+        background-color: #161513;
+      }
+      html[data-theme='light'][data-style='control-room'] {
+        background-color: #f1f5f9;
+      }
+      html[data-theme='dark'][data-style='control-room'] {
+        background-color: #060913;
+      }
+    </style>
+    <script>
+      ;(function () {
+        try {
+          var VALID_THEMES = { light: 1, dark: 1, system: 1 }
+          var VALID_STYLES = {
+            obsidian: 1,
+            dopamine: 1,
+            ink: 1,
+            editorial: 1,
+            'control-room': 1,
+          }
+          var META_COLORS = {
+            light: {
+              obsidian: '#f3f5fa',
+              dopamine: '#f9ebd7',
+              ink: '#f4efe6',
+              editorial: '#faf8f5',
+              'control-room': '#f1f5f9',
+            },
+            dark: {
+              obsidian: '#080a10',
+              dopamine: '#0d0b16',
+              ink: '#111314',
+              editorial: '#161513',
+              'control-room': '#060913',
+            },
+          }
+          var params = new URLSearchParams(window.location.search)
+          var qTheme = (params.get('theme') || '').toLowerCase()
+          var qStyle = (params.get('style') || '').toLowerCase()
+          var savedTheme = ''
+          var savedStyle = ''
+          try {
+            savedTheme = (window.localStorage.getItem('pyharness_theme') || '').toLowerCase()
+            savedStyle = (window.localStorage.getItem('pyharness_style') || '').toLowerCase()
+          } catch (_err) {}
+
+          var pref = VALID_THEMES[qTheme]
+            ? qTheme
+            : VALID_THEMES[savedTheme]
+              ? savedTheme
+              : 'system'
+          var style = VALID_STYLES[qStyle]
+            ? qStyle
+            : VALID_STYLES[savedStyle]
+              ? savedStyle
+              : 'obsidian'
+
+          var prefersDark =
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches
+          var resolved = pref === 'system' ? (prefersDark ? 'dark' : 'light') : pref
+
+          var root = document.documentElement
+          root.dataset.themePref = pref
+          root.dataset.theme = resolved
+          root.dataset.style = style
+          root.style.colorScheme = resolved
+
+          var meta = document.getElementById('meta-theme-color')
+          if (meta && META_COLORS[resolved] && META_COLORS[resolved][style]) {
+            meta.setAttribute('content', META_COLORS[resolved][style])
+          }
+        } catch (_e) {}
+      })()
+    </script>
   </head>
-  <body style="margin:0;background:#0f172a;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;">
+  <body>
     <div id="app"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -1,41 +1,153 @@
 /* ============================================================================
- * PyHarness Enterprise v0.6.0 — Embedded Dual-Workbench SPA (Zero-Node / Zero-CDN)
+ * PyHarness Enterprise v0.7.0 — Embedded Dual-Workbench SPA (Zero-Node / Zero-CDN)
  * ============================================================================ */
 
 const TOKEN_STORAGE_KEY = 'pyharness_token';
+const THEME_STORAGE_KEY = 'pyharness_theme';
+const STYLE_STORAGE_KEY = 'pyharness_style';
 const MAX_SEEN_EVENT_IDS = 2000;
+
+const SKIN_CATALOG = [
+  {
+    id: 'obsidian',
+    name: '黑曜磨砂',
+    subtitle: 'Linear × Apple Liquid Glass',
+    keywords: 'obsidian linear glass dark porcelain 黑曜 瓷白 磨砂 默认',
+    dots: ['#f4f6fb', '#4f46e5', '#09090b'],
+    themeColorLight: '#f4f6fb',
+    themeColorDark: '#09090b',
+  },
+  {
+    id: 'dopamine',
+    name: '多巴胺磨砂',
+    subtitle: '柔光糖果渐变 × 极简黑胶囊',
+    keywords: 'dopamine pastel peach sky mint aurora 多巴胺 糖果 柔光 磨砂 彩',
+    dots: ['#f9d6b8', '#b8dcff', '#18181b'],
+    themeColorLight: '#f6efe8',
+    themeColorDark: '#0d0b16',
+  },
+  {
+    id: 'ink',
+    name: '中国水墨',
+    subtitle: '宣纸墨韵 × 朱砂印 / 夜墨松烟',
+    keywords: 'ink chinese wash sumi xuan vermilion 水墨 宣纸 朱砂 国风 松烟',
+    dots: ['#f4efe6', '#b83b2a', '#3f5e5a'],
+    themeColorLight: '#f4efe6',
+    themeColorDark: '#111314',
+  },
+  {
+    id: 'editorial',
+    name: '暖纸杂志',
+    subtitle: 'Claude.ai × Swiss Warm Paper',
+    keywords: 'editorial paper warm serif terracotta claude 暖纸 杂志 排版',
+    dots: ['#faf8f5', '#c2593f', '#2d6a4f'],
+    themeColorLight: '#faf8f5',
+    themeColorDark: '#161513',
+  },
+  {
+    id: 'control-room',
+    name: '极客驾驶舱',
+    subtitle: 'Dot-Grid × Cyber Telemetry',
+    keywords: 'control-room cyber neon dotgrid telemetry 极客 驾驶舱 赛博 监控',
+    dots: ['#050811', '#06b6d4', '#8b5cf6'],
+    themeColorLight: '#eef2f7',
+    themeColorDark: '#050811',
+  },
+];
+
+const SVG_ICONS = {
+  book: '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>',
+  chart: '<path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/>',
+  barChart: '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
+  help: '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+  cpu: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/>',
+  plug: '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>',
+  puzzle: '<path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/>',
+  zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+  inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+  box: '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>',
+  edit: '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>',
+  trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  branch: '<line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+  file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+  brain: '<path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 1.98-3A2.5 2.5 0 0 1 9.5 2Z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-1.98-3A2.5 2.5 0 0 0 14.5 2Z"/>',
+  scale: '<path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="M7 21h10"/><path d="M12 3v18"/><path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/>',
+  alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+  check: '<polyline points="20 6 9 17 4 12"/>',
+  x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
+  search: '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+  refresh: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  play: '<polygon points="5 3 19 12 5 21 5 3"/>',
+  clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+  list: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+  lock: '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+  layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+  server: '<rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>',
+  activity: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>',
+  moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+  monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>',
+  palette: '<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>',
+  message: '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>',
+  arrowUpRight: '<line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/>',
+  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  dollar: '<line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/>',
+  filter: '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+  sparkles: '<path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/>',
+};
+
+function iconSvg(name, size = 15, extraClass = '') {
+  const body = SVG_ICONS[name] || SVG_ICONS.sparkles;
+  const cls = extraClass ? `ui-ico ${extraClass}` : 'ui-ico';
+  return `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+}
 
 const PRESET_SCENARIOS = [
   {
-    icon: '📚',
+    iconName: 'book',
+    slot: 1,
+    badgeCls: 'badge-indigo',
     badge: 'Hybrid RAG',
     title: 'RAG 规程检索',
-    desc: '混合检索 + 精排，带引用溯源核查安全规程与阈值',
+    desc: '混合检索 + 精排，带引用溯源核查安全规程与闭锁阈值',
     prompt: 'SF6 高压断路器闭锁压力阈值是多少 MPa？请给出巡检处置规程与引用依据。',
   },
   {
-    icon: '📊',
+    iconName: 'barChart',
+    slot: 2,
+    badgeCls: 'badge-blue',
     badge: 'SQL Sandbox',
     title: 'SQL 并发统计',
     desc: '只读 SQL 沙箱并发查表结构与各区域停机时长聚合分析',
     prompt: '用 SQL 统计各区域故障数和总停机时长，并分析重点风险区域。',
   },
   {
-    icon: '🛡️',
+    iconName: 'shield',
+    slot: 3,
+    badgeCls: 'badge-amber',
     badge: 'HITL + SoD',
     title: '高危人工审批',
-    desc: '触发 MCP 高危告警挂起，支持行内审批与四眼原则 (SoD) 切换审批',
+    desc: '触发 MCP 高危告警挂起，支持行内审批与四眼原则 (SoD)',
     prompt: '立即向值班群发送 INC-2026-01 高危紧急告警（测试人工审批）',
   },
   {
-    icon: '❓',
+    iconName: 'help',
+    slot: 4,
+    badgeCls: 'badge-cyan',
     badge: 'Clarification',
     title: '交互式追问澄清',
-    desc: '触发 ask_user_question 结构化选项卡片，用户确认后继续执行',
+    desc: '触发 ask_user_question 结构化选项卡片，确认后继续执行',
     prompt: '请先澄清统计口径并帮我排查近期设备隐患情况',
   },
   {
-    icon: '🤖',
+    iconName: 'cpu',
+    slot: 5,
+    badgeCls: 'badge-violet',
     badge: 'Subagents',
     title: '子代理隔离委派',
     desc: '通过 ctx.subagents 委派最小权限 researcher 子代理并行调查',
@@ -45,30 +157,37 @@ const PRESET_SCENARIOS = [
 
 const ADMIN_TAB_META = {
   overview: {
+    iconName: 'chart',
     title: '运行总览 & FinOps',
     subtitle: '平台基础设施拓扑、多模型路由健康度与部门级 Token / 成本核算',
   },
   rag: {
+    iconName: 'book',
     title: '知识库管理',
     subtitle: '多格式文档上传解析（MD / TXT / CSV / JSON / DOCX / XLSX / PDF）与 Hybrid RAG 检索测试',
   },
   skills: {
+    iconName: 'puzzle',
     title: 'Skill 生命周期',
     subtitle: 'Skill 就绪诊断（缺失工具告警）、调用统计、热重载与 draft / published / deprecated 状态切换',
   },
   mcp: {
+    iconName: 'plug',
     title: 'MCP 与工具目录',
     subtitle: '已注册工具风险分级清单与 Streamable HTTP 外部 MCP 服务器动态挂载',
   },
   governance: {
+    iconName: 'shield',
     title: '安全治理中心',
     subtitle: 'Supervisor 人工审批队列（四眼原则 SoD）、动态 ACP 策略、话题准入与零信任凭证中继',
   },
   memories: {
+    iconName: 'brain',
     title: '长期记忆管理',
     subtitle: '按项目与全局作用域检索、新增或清理跨会话持久记忆',
   },
   scheduler: {
+    iconName: 'clock',
     title: '定时自治任务',
     subtitle: 'Cron / 间隔周期任务编排、手动立即触发与执行产物回溯',
   },
@@ -95,6 +214,15 @@ function getLocalTimezone() {
 const state = {
   mode: 'chat',
   adminTab: 'overview',
+  themePref: 'system',
+  resolvedTheme: 'light',
+  style: 'obsidian',
+  orbState: 'idle',
+
+  cmdkOpen: false,
+  cmdkQuery: '',
+  cmdkSelectedIdx: 0,
+  cmdkItems: [],
 
   auth: {
     auth_mode: 'dev',
@@ -619,7 +747,7 @@ function defaultPluginEventCardRenderer(evt, context = {}) {
     `<div class="plugin-event-card">` +
       `<div class="plugin-event-header">` +
         `<div class="plugin-event-title">` +
-          `<span>🔌</span>` +
+          `${iconSvg('plug', 14)}` +
           `<span>${escapeHtml(pluginName)}</span>` +
           `<span class="badge ${badgeCls}">${escapeHtml(eventName)}</span>` +
         `</div>` +
@@ -710,6 +838,496 @@ function showToast(message, type = 'info', durationMs = 3600) {
     el.style.transition = 'opacity 0.2s ease';
     window.setTimeout(() => el.remove(), 220);
   }, durationMs);
+}
+
+/* ============================================================================
+ * Dual Theme (Light / Dark / System) + 5 Curated Skins + View Transitions
+ * ============================================================================ */
+
+function resolveThemePreference(pref) {
+  const clean = pref === 'light' || pref === 'dark' || pref === 'system' ? pref : 'system';
+  if (clean === 'system') {
+    const prefersDark =
+      typeof window !== 'undefined' &&
+      window.matchMedia &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches;
+    return prefersDark ? 'dark' : 'light';
+  }
+  return clean;
+}
+
+function getSkinById(styleId) {
+  return SKIN_CATALOG.find((s) => s.id === styleId) || SKIN_CATALOG[0];
+}
+
+function syncThemeAndStyleControls() {
+  const switcher = document.getElementById('theme-switcher');
+  if (switcher) {
+    switcher.querySelectorAll('[data-theme-choice]').forEach((btn) => {
+      const isAct = btn.dataset.themeChoice === state.themePref;
+      btn.classList.toggle('active', isAct);
+      btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+    });
+  }
+
+  const skin = getSkinById(state.style);
+  const labelEl = document.getElementById('style-picker-label');
+  if (labelEl) labelEl.textContent = skin.name;
+
+  const dotsEl = document.getElementById('style-picker-dots');
+  if (dotsEl) {
+    dotsEl.innerHTML = skin.dots
+      .map((hex) => `<span class="swatch-dot" style="background:${hex}"></span>`)
+      .join('');
+  }
+
+  const popover = document.getElementById('style-picker-popover');
+  if (popover) {
+    popover.querySelectorAll('[data-style-choice]').forEach((opt) => {
+      opt.classList.toggle('active', opt.dataset.styleChoice === skin.id);
+    });
+  }
+
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute(
+      'content',
+      state.resolvedTheme === 'dark' ? skin.themeColorDark : skin.themeColorLight
+    );
+  }
+}
+
+function commitThemeAndStyleDom(nextPref, nextStyle, persist = true) {
+  const validPref = nextPref === 'light' || nextPref === 'dark' || nextPref === 'system' ? nextPref : 'system';
+  const skin = getSkinById(nextStyle);
+  const resolved = resolveThemePreference(validPref);
+
+  state.themePref = validPref;
+  state.resolvedTheme = resolved;
+  state.style = skin.id;
+
+  const root = document.documentElement;
+  root.dataset.theme = resolved;
+  root.dataset.themePref = validPref;
+  root.dataset.style = skin.id;
+  root.style.colorScheme = resolved;
+
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, validPref);
+      localStorage.setItem(STYLE_STORAGE_KEY, skin.id);
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
+  }
+
+  syncThemeAndStyleControls();
+}
+
+function applyThemeAndStyle(options = {}) {
+  const nextPref = options.themePref !== undefined ? options.themePref : state.themePref;
+  const nextStyle = options.style !== undefined ? options.style : state.style;
+  const persist = options.persist !== false;
+  const sourceEvent = options.event || null;
+
+  // Commit desired reactive state synchronously BEFORE async ViewTransition callback
+  // so rapid consecutive clicks (e.g. theme + skin) never read stale state.
+  const validPref = nextPref === 'light' || nextPref === 'dark' || nextPref === 'system' ? nextPref : 'system';
+  const skin = getSkinById(nextStyle);
+  state.themePref = validPref;
+  state.resolvedTheme = resolveThemePreference(validPref);
+  state.style = skin.id;
+
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const canReveal =
+    !reducedMotion &&
+    sourceEvent &&
+    sourceEvent.isTrusted === true &&
+    document.visibilityState === 'visible' &&
+    typeof document.startViewTransition === 'function';
+
+  if (!canReveal) {
+    commitThemeAndStyleDom(state.themePref, state.style, persist);
+    return;
+  }
+
+  const x = typeof sourceEvent.clientX === 'number' && sourceEvent.clientX > 0
+    ? sourceEvent.clientX
+    : window.innerWidth / 2;
+  const y = typeof sourceEvent.clientY === 'number' && sourceEvent.clientY > 0
+    ? sourceEvent.clientY
+    : 28;
+  const maxRadius = Math.hypot(
+    Math.max(x, window.innerWidth - x),
+    Math.max(y, window.innerHeight - y)
+  );
+
+  let committed = false;
+  const commitOnce = () => {
+    if (committed) return;
+    committed = true;
+    commitThemeAndStyleDom(state.themePref, state.style, persist);
+  };
+  const fallbackTimer = window.setTimeout(commitOnce, 120);
+
+  try {
+    const transition = document.startViewTransition(() => {
+      window.clearTimeout(fallbackTimer);
+      commitOnce();
+    });
+    transition.ready.then(() => {
+      document.documentElement.animate(
+        {
+          clipPath: [
+            `circle(0px at ${x}px ${y}px)`,
+            `circle(${maxRadius}px at ${x}px ${y}px)`,
+          ],
+        },
+        {
+          duration: 460,
+          easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+          pseudoElement: '::view-transition-new(root)',
+        }
+      );
+    }).catch(() => {});
+  } catch {
+    window.clearTimeout(fallbackTimer);
+    commitOnce();
+  }
+}
+
+function initThemeAndStyleEngine() {
+  const root = document.documentElement;
+  const initialPref = root.dataset.themePref || 'system';
+  const initialStyle = root.dataset.style || 'obsidian';
+  commitThemeAndStyleDom(initialPref, initialStyle, false);
+
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSchemeChange = () => {
+      if (state.themePref === 'system') {
+        commitThemeAndStyleDom('system', state.style, false);
+      }
+    };
+    if (typeof media.addEventListener === 'function') {
+      media.addEventListener('change', onSchemeChange);
+    } else if (typeof media.addListener === 'function') {
+      media.addListener(onSchemeChange);
+    }
+  }
+}
+
+/* ============================================================================
+ * Liquid Breathing Agent Status Orb Controller
+ * ============================================================================ */
+
+const ORB_STATE_LABELS = {
+  idle: '智能体实时状态：就绪待命',
+  thinking: '智能体实时状态：深度推理中',
+  tool: '智能体实时状态：沙箱 / 工具调用中',
+  approval: '智能体实时状态：等待人工审批 (HITL)',
+  verified: '智能体实时状态：SHA-256 审计链已验签',
+};
+
+function deriveAgentOrbState() {
+  const lastMsg = state.messages[state.messages.length - 1];
+  if (lastMsg && lastMsg.role === 'assistant') {
+    const hasPendingApproval = (lastMsg.approvals || []).some((a) => !a.resolved);
+    if (hasPendingApproval) return 'approval';
+    if (state.isRunning) {
+      const hasRunningTool = (lastMsg.toolCalls || []).some((tc) => tc.status === 'running');
+      if (hasRunningTool) return 'tool';
+      return 'thinking';
+    }
+  }
+  if (state.isRunning) return 'thinking';
+  if (state.pendingApprovalsCount > 0) return 'approval';
+  if (state.auditVerification && state.auditVerification.valid) return 'verified';
+  return 'idle';
+}
+
+function syncAgentOrbState(explicitState = null) {
+  const next = explicitState && ORB_STATE_LABELS[explicitState]
+    ? explicitState
+    : deriveAgentOrbState();
+  state.orbState = next;
+  const label = ORB_STATE_LABELS[next] || ORB_STATE_LABELS.idle;
+  document.querySelectorAll('.agent-orb').forEach((el) => {
+    el.dataset.orbState = next;
+    el.setAttribute('title', label);
+  });
+}
+
+/* ============================================================================
+ * Global Command Palette (⌘K / Ctrl+K)
+ * ============================================================================ */
+
+function buildCmdkCatalog() {
+  const items = [];
+
+  // 1. Quick Actions
+  items.push(
+    {
+      group: '快捷操作',
+      icon: 'plus',
+      title: '新建对话',
+      sub: '清空当前上下文并开启新的 Agent 会话',
+      keywords: 'new chat session 新建 对话 会话',
+      run: () => {
+        switchMode('chat');
+        startNewSession();
+      },
+    },
+    {
+      group: '快捷操作',
+      icon: state.mode === 'chat' ? 'shield' : 'message',
+      title: state.mode === 'chat' ? '切换到企业管理台' : '切换到对话工作台',
+      sub: state.mode === 'chat' ? '进入治理、FinOps、RAG 与插件管理' : '返回流式对话与工具调用工作台',
+      keywords: 'switch mode admin chat 工作台 管理台 切换',
+      run: () => switchMode(state.mode === 'chat' ? 'admin' : 'chat'),
+    },
+    {
+      group: '快捷操作',
+      icon: 'sun',
+      title: '切换浅色模式 (Light)',
+      sub: state.themePref === 'light' ? '当前已启用' : '切换到高对比度明亮表面',
+      keywords: 'theme light day 浅色 亮色 主题 白天',
+      run: () => applyThemeAndStyle({ themePref: 'light' }),
+    },
+    {
+      group: '快捷操作',
+      icon: 'moon',
+      title: '切换深色模式 (Dark)',
+      sub: state.themePref === 'dark' ? '当前已启用' : '切换到护眼深色沉浸界面',
+      keywords: 'theme dark night 深色 暗色 夜间 主题',
+      run: () => applyThemeAndStyle({ themePref: 'dark' }),
+    },
+    {
+      group: '快捷操作',
+      icon: 'monitor',
+      title: '跟随系统主题 (System)',
+      sub: `当前自动解析为 ${state.resolvedTheme === 'dark' ? '深色' : '浅色'}`,
+      keywords: 'theme system auto 跟随系统 自动 主题',
+      run: () => applyThemeAndStyle({ themePref: 'system' }),
+    },
+    {
+      group: '快捷操作',
+      icon: 'shield',
+      title: 'SHA-256 审计链验签',
+      sub: `验证当前会话 (${state.activeSessionId}) 的事件完整性`,
+      keywords: 'audit verify sha256 审计 验签 哈希链',
+      run: () => {
+        switchMode('chat');
+        handleVerifyAudit();
+      },
+    },
+    {
+      group: '快捷操作',
+      icon: 'activity',
+      title: state.drawerOpen ? '收起实时事件流抽屉' : '展开实时事件流抽屉',
+      sub: `当前已捕获 ${state.events.length} 条 SSE 轨迹事件`,
+      keywords: 'drawer events sse waterfall 事件 抽屉 瀑布',
+      run: () => {
+        switchMode('chat');
+        state.drawerOpen = !state.drawerOpen;
+        applyDrawerVisibility();
+      },
+    },
+    {
+      group: '快捷操作',
+      icon: 'users',
+      title: '打开登录 / 账号切换',
+      sub: `当前身份：${state.auth?.principal?.user_id || 'anonymous'} (${state.auth?.principal?.tenant_id || 'default'})`,
+      keywords: 'auth login account switch sod supervisor 登录 切换 账号 认证',
+      run: () => {
+        renderAuthModalCurrent();
+        openModal('modal-auth');
+        loadDemoAccounts();
+      },
+    }
+  );
+
+  // 2. All 5 StyleKit Skins
+  for (const skin of SKIN_CATALOG) {
+    items.push({
+      group: '切换皮肤 (StyleKit)',
+      icon: 'palette',
+      dots: skin.dots,
+      title: `切换皮肤：${skin.name}`,
+      sub: `${skin.subtitle}${state.style === skin.id ? ' · 当前使用中' : ''}`,
+      keywords: `skin style 皮肤 风格 ${skin.keywords}`,
+      run: () => {
+        applyThemeAndStyle({ style: skin.id });
+        showToast(`已切换至「${skin.name}」皮肤`, 'success', 2200);
+      },
+    });
+  }
+
+  // 3. All 5 Preset AI Scenarios
+  PRESET_SCENARIOS.forEach((p) => {
+    items.push({
+      group: '预设 AI 场景',
+      icon: p.iconName,
+      title: `${p.title} (${p.badge})`,
+      sub: p.desc,
+      keywords: `preset scenario 场景 演示 ${p.title} ${p.badge} ${p.desc}`,
+      run: () => {
+        switchMode('chat');
+        if (state.isRunning) {
+          showToast('当前会话正在执行中，请稍候或新建对话', 'warning');
+          return;
+        }
+        sendChatMessage(p.prompt);
+      },
+    });
+  });
+
+  // 4. Built-in Admin Console Tabs + Dynamic Plugin Tabs
+  for (const [key, meta] of Object.entries(ADMIN_TAB_META)) {
+    items.push({
+      group: '企业管理台分区',
+      icon: meta.iconName || 'sliders',
+      title: meta.title,
+      sub: meta.subtitle,
+      keywords: `admin tab 管理台 ${key} ${meta.title} ${meta.subtitle}`,
+      run: () => {
+        switchMode('admin');
+        switchAdminTab(key);
+      },
+    });
+  }
+  for (const tab of state.pluginTabs || []) {
+    items.push({
+      group: '企业管理台分区',
+      icon: 'puzzle',
+      title: `插件：${tab.title}`,
+      sub: tab.subtitle || tab.endpoint || tab.plugin,
+      keywords: `plugin admin 插件 ${tab.title} ${tab.plugin} ${tab.id}`,
+      run: () => {
+        switchMode('admin');
+        switchAdminTab(tab.tabKey);
+      },
+    });
+  }
+
+  // 5. Recent Historical Sessions
+  for (const s of (state.sessions || []).slice(0, 8)) {
+    const title = s.title || s.session_id;
+    items.push({
+      group: '近期历史会话',
+      icon: 'message',
+      title,
+      sub: `${s.session_id} · 分支 ${s.active_branch || 'main'} · ${Number(s.event_count ?? 0)} 事件`,
+      keywords: `session history 会话 历史 ${title} ${s.session_id} ${s.active_branch || ''}`,
+      run: () => {
+        switchMode('chat');
+        selectSession(s.session_id);
+      },
+    });
+  }
+
+  return items;
+}
+
+function filterCmdkItems(query) {
+  const all = buildCmdkCatalog();
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return all;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  return all.filter((item) => {
+    const hay = `${item.group} ${item.title} ${item.sub || ''} ${item.keywords || ''}`.toLowerCase();
+    return tokens.every((tok) => hay.includes(tok));
+  });
+}
+
+function renderCmdkResults() {
+  const listEl = document.getElementById('cmdk-results');
+  const countEl = document.getElementById('cmdk-count');
+  if (!listEl) return;
+
+  const filtered = filterCmdkItems(state.cmdkQuery);
+  state.cmdkItems = filtered;
+  if (state.cmdkSelectedIdx >= filtered.length) {
+    state.cmdkSelectedIdx = Math.max(0, filtered.length - 1);
+  }
+  if (countEl) countEl.textContent = `${filtered.length} 项`;
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = '<div class="empty-mini">未匹配到相关命令、皮肤或会话。</div>';
+    return;
+  }
+
+  let html = '';
+  let lastGroup = '';
+  filtered.forEach((item, idx) => {
+    if (item.group !== lastGroup) {
+      html += `<div class="cmdk-group-label">${escapeHtml(item.group)}</div>`;
+      lastGroup = item.group;
+    }
+    const selCls = idx === state.cmdkSelectedIdx ? 'selected' : '';
+    const dotsHtml = Array.isArray(item.dots)
+      ? `<span class="swatch-dots">${item.dots.map((hex) => `<span class="swatch-dot" style="background:${hex}"></span>`).join('')}</span>`
+      : '';
+    html +=
+      `<button type="button" class="cmdk-item ${selCls}" role="option" aria-selected="${idx === state.cmdkSelectedIdx ? 'true' : 'false'}" data-cmdk-idx="${idx}">` +
+        `<span class="cmdk-item-left">` +
+          `<span class="cmdk-item-ico">${iconSvg(item.icon, 14)}</span>` +
+          `<span class="cmdk-item-text">` +
+            `<span class="cmdk-item-title">${escapeHtml(item.title)}</span>` +
+            (item.sub ? `<span class="cmdk-item-sub">${escapeHtml(item.sub)}</span>` : '') +
+          `</span>` +
+        `</span>` +
+        dotsHtml +
+      `</button>`;
+  });
+
+  listEl.innerHTML = html;
+  const activeEl = listEl.querySelector('.cmdk-item.selected');
+  if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+    activeEl.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function openCmdk() {
+  state.cmdkOpen = true;
+  state.cmdkQuery = '';
+  state.cmdkSelectedIdx = 0;
+  closeStylePickerPopover();
+  const modal = document.getElementById('modal-cmdk');
+  const input = document.getElementById('cmdk-input');
+  if (modal) modal.classList.remove('hidden');
+  if (input) {
+    input.value = '';
+    window.setTimeout(() => input.focus(), 10);
+  }
+  renderCmdkResults();
+}
+
+function closeCmdk() {
+  state.cmdkOpen = false;
+  document.getElementById('modal-cmdk')?.classList.add('hidden');
+}
+
+function executeCmdkItem(idx) {
+  const item = state.cmdkItems[idx];
+  if (!item) return;
+  closeCmdk();
+  try {
+    item.run();
+  } catch (err) {
+    showToast(`执行失败: ${err.message}`, 'error');
+  }
+}
+
+function closeStylePickerPopover() {
+  const pop = document.getElementById('style-picker-popover');
+  const btn = document.getElementById('btn-style-picker');
+  if (pop) pop.classList.add('hidden');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
 }
 
 /* ============================================================================
@@ -910,7 +1528,7 @@ function renderDemoAccountsGrid() {
           `<div class="demo-account-desc">${escapeHtml(acc.description || '')}</div>` +
           `<button type="button" class="btn ${isCurrent ? 'btn-emerald' : 'btn-primary'} btn-sm btn-block" ` +
             `data-action="demo-login" data-username="${escapeHtml(acc.username)}">` +
-            (isCurrent ? '✓ 当前已登录（重新签发）' : '⚡ 一键切换登录') +
+            (isCurrent ? `${iconSvg('check', 13)}<span>当前已登录（重新签发）</span>` : `${iconSvg('zap', 13)}<span>一键切换登录</span>`) +
           `</button>` +
         `</div>`
       );
@@ -930,6 +1548,7 @@ async function refreshPendingApprovalsBadge() {
       el.textContent = String(count);
       el.classList.toggle('hidden', count === 0);
     });
+    syncAgentOrbState();
   } catch {
     // Non-fatal
   }
@@ -1018,14 +1637,14 @@ function renderSessionList() {
           `<div class="session-item-main">` +
             `<div class="session-item-title" title="${escapeHtml(title)}">${escapeHtml(title)}</div>` +
             `<div class="session-item-meta">` +
-              `<span>⎇ ${escapeHtml(branch)}</span>` +
-              `<span>· ${evCount} 事件</span>` +
+              `<span class="heading-with-ico">${iconSvg('branch', 11)}<span>${escapeHtml(branch)}</span></span>` +
+              `<span class="tabular-nums">· ${evCount} 事件</span>` +
               (timeLabel ? `<span>· ${escapeHtml(timeLabel)}</span>` : '') +
             `</div>` +
           `</div>` +
           `<div class="session-item-actions">` +
-            `<button type="button" class="session-action-btn" data-action="rename-session" data-sid="${escapeHtml(s.session_id)}" title="重命名 / 调整项目">✏️</button>` +
-            `<button type="button" class="session-action-btn delete" data-action="delete-session" data-sid="${escapeHtml(s.session_id)}" title="删除会话">🗑️</button>` +
+            `<button type="button" class="session-action-btn" data-action="rename-session" data-sid="${escapeHtml(s.session_id)}" title="重命名 / 调整项目" aria-label="重命名">${iconSvg('edit', 13)}</button>` +
+            `<button type="button" class="session-action-btn delete" data-action="delete-session" data-sid="${escapeHtml(s.session_id)}" title="删除会话" aria-label="删除">${iconSvg('trash', 13)}</button>` +
           `</div>` +
         `</div>`
       );
@@ -1274,7 +1893,7 @@ function renderStagedFiles() {
           : formatBytes(f?.size_bytes ?? f?.size);
       return (
         `<span class="file-chip">` +
-          `<span>📄 ${escapeHtml(name)}</span>` +
+          `<span class="heading-with-ico">${iconSvg('file', 13)}<span>${escapeHtml(name)}</span></span>` +
           (sizeText ? `<span class="muted-text">${escapeHtml(sizeText)}</span>` : '') +
         `</span>`
       );
@@ -1373,6 +1992,7 @@ async function handleVerifyAudit() {
     state.auditVerification = res;
     renderChatToolbar();
     renderTelemetryCard();
+    syncAgentOrbState();
     if (res.valid) {
       showToast(`SHA-256 哈希链验签通过（共 ${res.event_count} 条事件）`, 'success');
     } else {
@@ -1766,7 +2386,7 @@ function handleSSEFrame(frame, options = {}) {
     case 'turn_steered': {
       msg.notices.push({
         kind: 'steer',
-        text: `⚡ 已注入运行中纠偏指令：${payload.content || ''}`,
+        text: `已注入运行中纠偏指令：${payload.content || ''}`,
       });
       break;
     }
@@ -1774,7 +2394,7 @@ function handleSSEFrame(frame, options = {}) {
     case 'followup_enqueued': {
       msg.notices.push({
         kind: 'steer',
-        text: `📥 自动接续执行追加任务：${payload.content || ''}`,
+        text: `自动接续执行追加任务：${payload.content || ''}`,
       });
       break;
     }
@@ -1872,7 +2492,7 @@ function handleSSEFrame(frame, options = {}) {
       msg.streaming = false;
       msg.notices.push({
         kind: 'policy',
-        text: `⏹ 执行已取消 (${payload.reason || 'cancelled'})`,
+        text: `执行已取消 (${payload.reason || 'cancelled'})`,
       });
       break;
     }
@@ -1903,6 +2523,7 @@ function handleSSEFrame(frame, options = {}) {
       break;
   }
 
+  syncAgentOrbState();
   scheduleChatRender();
 }
 
@@ -2047,7 +2668,7 @@ async function sendSteerDirective() {
       body: { message },
     });
     if (input) input.value = '';
-    showToast('⚡ 纠偏指令已高优先级注入当前轮次', 'success');
+    showToast('纠偏指令已高优先级注入当前轮次', 'success');
   } catch (err) {
     showToast(`发送纠偏失败: ${err.message}`, 'error');
   }
@@ -2063,7 +2684,7 @@ async function sendFollowupDirective() {
       body: { message },
     });
     if (input) input.value = '';
-    showToast('📥 追加任务已排入队尾，待当前轮次完成后自动执行', 'success');
+    showToast('追加任务已排入队尾，待当前轮次完成后自动执行', 'success');
   } catch (err) {
     showToast(`追加任务失败: ${err.message}`, 'error');
   }
@@ -2083,7 +2704,7 @@ async function cancelActiveTurn() {
     await apiFetch(`/api/v1/sessions/${encodeURIComponent(state.activeSessionId)}/cancel`, {
       method: 'POST',
     });
-    showToast('⏹ 已发送取消指令', 'warning');
+    showToast('已发送取消指令', 'warning');
   } catch (err) {
     if (fallbackTimer !== null) window.clearTimeout(fallbackTimer);
     if (activeAbort && state.streamAbort === activeAbort) {
@@ -2153,21 +2774,24 @@ function updateComposerState() {
   const btnCancel = document.getElementById('btn-cancel');
   const statusEl = document.getElementById('composer-status');
   const liveDot = document.getElementById('stream-live-dot');
+  const composerCard = document.getElementById('composer-card');
 
   const running = state.isRunning;
   btnSend?.classList.toggle('hidden', running);
   btnSteer?.classList.toggle('hidden', !running);
   btnFollowup?.classList.toggle('hidden', !running);
   btnCancel?.classList.toggle('hidden', !running);
+  composerCard?.classList.toggle('is-streaming', running);
 
   if (statusEl) {
     statusEl.textContent = running
-      ? '智能体执行中 · 输入指令后按 Enter 立即 ⚡ 纠偏，或点击 📥 追加'
-      : '就绪 · Enter 发送 · Shift+Enter 换行';
+      ? '智能体执行中 · 按 Enter 立即纠偏 (Steer)，或点击追加排入队尾'
+      : '就绪 · Enter 发送 · Shift+Enter 换行 · ⌘K 命令面板';
   }
   if (liveDot) {
     liveDot.className = `status-dot ${running ? 'dot-live' : 'dot-idle'}`;
   }
+  syncAgentOrbState();
 }
 
 function scheduleChatRender() {
@@ -2189,29 +2813,51 @@ function scheduleWaterfallRender() {
 }
 
 function renderWelcomeHeroHtml() {
-  const cards = PRESET_SCENARIOS.map(
-    (p, idx) =>
-      `<button type="button" class="preset-card" data-action="run-preset" data-preset-idx="${idx}">` +
-        `<div class="preset-title">` +
-          `<span>${p.icon}</span>` +
-          `<span>${escapeHtml(p.title)}</span>` +
-          `<span class="badge badge-indigo">${escapeHtml(p.badge)}</span>` +
+  const cards = PRESET_SCENARIOS.map((p, idx) => {
+    const isFeatured = p.slot === 1;
+    const previewHtml = isFeatured
+      ? `<div class="preset-prompt-preview">` +
+          `<span>${escapeHtml(p.prompt)}</span>` +
+          `${iconSvg('arrowUpRight', 13)}` +
+        `</div>`
+      : '';
+    return (
+      `<button type="button" class="preset-card spotlight-card" data-bento-slot="${p.slot}" data-action="run-preset" data-preset-idx="${idx}">` +
+        `<div class="preset-head">` +
+          `<span class="preset-ico-box">${iconSvg(p.iconName, 16)}</span>` +
+          `<span class="badge ${escapeHtml(p.badgeCls || 'badge-indigo')}">${escapeHtml(p.badge)}</span>` +
         `</div>` +
+        `<div class="preset-title">${escapeHtml(p.title)}</div>` +
         `<div class="preset-desc">${escapeHtml(p.desc)}</div>` +
+        previewHtml +
       `</button>`
-  ).join('');
+    );
+  }).join('');
+
+  const orbState = escapeHtml(state.orbState || 'idle');
+  const orbTitle = escapeHtml(ORB_STATE_LABELS[state.orbState] || ORB_STATE_LABELS.idle);
 
   return (
     `<div class="welcome-hero">` +
-      `<div class="welcome-badge-row">` +
-        `<span class="badge badge-indigo">Zero-Node Offline Ready</span>` +
-        `<span class="badge badge-emerald">SHA-256 Audit Chain</span>` +
-        `<span class="badge badge-amber">Four-Eyes SoD &amp; Dynamic ACP</span>` +
-        `<span class="badge badge-cyan">Hybrid RAG + Sandboxes</span>` +
+      `<div class="welcome-hero-top">` +
+        `<div class="hero-orb-stage">` +
+          `<span class="hero-orb-ring" aria-hidden="true"></span>` +
+          `<span class="agent-orb hero-orb" data-orb-state="${orbState}" title="${orbTitle}">` +
+            `<span class="orb-halo"></span>` +
+            `<span class="orb-core"></span>` +
+            `<span class="orb-specular"></span>` +
+          `</span>` +
+        `</div>` +
+        `<div class="welcome-badge-row">` +
+          `<span class="badge badge-indigo">${iconSvg('sparkles', 11)} Zero-Node Offline Ready</span>` +
+          `<span class="badge badge-emerald">${iconSvg('shield', 11)} SHA-256 Audit Chain</span>` +
+          `<span class="badge badge-amber">${iconSvg('lock', 11)} Four-Eyes SoD &amp; ACP</span>` +
+          `<span class="badge badge-cyan">${iconSvg('layers', 11)} Hybrid RAG + Sandboxes</span>` +
+        `</div>` +
+        `<h2>欢迎使用 PyHarness 企业智能体工作台</h2>` +
+        `<p>选择一个企业场景卡片立即启动智能体协同，或在下方输入指令、挂载多格式文档（MD / CSV / DOCX / XLSX / PDF）到会话沙箱与知识库。</p>` +
       `</div>` +
-      `<h2>欢迎使用 PyHarness 企业智能体工作台</h2>` +
-      `<p>选择一个典型企业场景立即体验，或在下方输入您的指令、上传文档（支持 Markdown / CSV / DOCX / XLSX / PDF）到会话沙箱或知识库。</p>` +
-      `<div class="preset-grid">${cards}</div>` +
+      `<div class="bento-preset-grid">${cards}</div>` +
     `</div>`
   );
 }
@@ -2227,7 +2873,7 @@ function renderAssistantMessageHtml(msg) {
 
   // Header & Activated Skills chips
   const skillChips = (msg.skills || [])
-    .map((s) => `<span class="badge badge-violet">🧩 ${escapeHtml(s)}</span>`)
+    .map((s) => `<span class="badge badge-violet">${iconSvg('puzzle', 11)} ${escapeHtml(s)}</span>`)
     .join('');
 
   parts.push(
@@ -2251,7 +2897,7 @@ function renderAssistantMessageHtml(msg) {
       .join('');
     parts.push(
       `<details class="trace-details" data-detail-key="think:${escapeHtml(msg.id)}" ${msg.streaming ? 'open' : ''}>` +
-        `<summary>🧠 推理与规划过程（${msg.thinkingSteps.length} 步）</summary>` +
+        `<summary>${iconSvg('brain', 14)}<span>推理与规划过程（${msg.thinkingSteps.length} 步）</span></summary>` +
         `<div class="trace-details-body">${stepsHtml}</div>` +
       `</details>`
     );
@@ -2263,7 +2909,7 @@ function renderAssistantMessageHtml(msg) {
     const cls = dec === 'deny' ? 'security' : 'policy';
     parts.push(
       `<div class="alert-banner ${cls}">` +
-        `<span>⚖️</span>` +
+        `${iconSvg('scale', 15)}` +
         `<div><strong>ACP 策略 [${escapeHtml(pa.mode)} / ${escapeHtml(dec.toUpperCase())}]</strong> ` +
           `<code>${escapeHtml(pa.tool_name)}</code> (${escapeHtml(pa.rule_id || 'rule')})` +
           (pa.reason ? ` — ${escapeHtml(pa.reason)}` : '') +
@@ -2283,7 +2929,7 @@ function renderAssistantMessageHtml(msg) {
     }
     parts.push(
       `<div class="alert-banner security">` +
-        `<span>🚨</span>` +
+        `${iconSvg('alert', 15)}` +
         `<div><strong>安全护栏告警</strong> <code>${escapeHtml(sa.tool_name)}</code> — ${escapeHtml(details.join(' | ') || '已触发安全扫描')}</div>` +
       `</div>`
     );
@@ -2299,7 +2945,7 @@ function renderAssistantMessageHtml(msg) {
           : `${sa.status}${sa.steps != null ? ` · ${sa.steps}步` : ''}${sa.usage_tokens != null ? ` · ${sa.usage_tokens} tok` : ''}`;
         return (
           `<span class="badge ${running ? 'badge-blue' : 'badge-violet'}" title="${escapeHtml(sa.summary || sa.task)}">` +
-            `🤖 子代理 ${escapeHtml(sa.profile)} (D${escapeHtml(sa.depth)}): ${escapeHtml(stats)}` +
+            `${iconSvg('cpu', 12)} 子代理 ${escapeHtml(sa.profile)} (D${escapeHtml(sa.depth)}): ${escapeHtml(stats)}` +
           `</span>`
         );
       })
@@ -2317,7 +2963,7 @@ function renderAssistantMessageHtml(msg) {
             : tc.is_error
               ? '<span class="badge badge-rose">异常</span>'
               : '<span class="badge badge-emerald">完成</span>';
-        const dur = tc.duration_ms != null ? `<span class="muted-text">${Number(tc.duration_ms).toFixed(0)} ms</span>` : '';
+        const dur = tc.duration_ms != null ? `<span class="muted-text tabular-nums">${Number(tc.duration_ms).toFixed(0)} ms</span>` : '';
         const bodyLines = [];
         if (tc.arguments !== null && tc.arguments !== undefined) {
           bodyLines.push(`// Arguments\n${prettyJson(tc.arguments)}`);
@@ -2330,7 +2976,7 @@ function renderAssistantMessageHtml(msg) {
           `<details class="tool-item" data-detail-key="${escapeHtml(detailKey)}">` +
             `<summary>` +
               `<div class="tool-item-left">` +
-                `<span>🔧</span>` +
+                `${iconSvg('wrench', 13)}` +
                 `<span class="tool-item-name">${escapeHtml(tc.tool_name)}</span>` +
                 renderRiskBadge(tc.risk_level) +
               `</div>` +
@@ -2350,9 +2996,10 @@ function renderAssistantMessageHtml(msg) {
       .map(
         (a) =>
           `<button type="button" class="artifact-chip" data-action="inspect-artifact" data-aid="${escapeHtml(a.artifact_id)}">` +
-            `<span>📦 ${escapeHtml(a.artifact_id)}</span>` +
+            `${iconSvg('box', 13)}` +
+            `<span>${escapeHtml(a.artifact_id)}</span>` +
             `<span class="muted-text">${escapeHtml(a.tool_name)} · ${formatNumber(a.char_count)} 字符</span>` +
-            `<span>查看 ↗</span>` +
+            `${iconSvg('arrowUpRight', 12)}` +
           `</button>`
       )
       .join('');
@@ -2366,7 +3013,7 @@ function renderAssistantMessageHtml(msg) {
       parts.push(
         `<div class="inline-gov-card resolved">` +
           `<div class="inline-gov-header">` +
-            `<div class="inline-gov-title">${ok ? '✅ 已批准执行' : '⛔ 已拒绝执行'} · <code>${escapeHtml(ap.tool_name)}</code></div>` +
+            `<div class="inline-gov-title">${iconSvg(ok ? 'check' : 'x', 15)}<span>${ok ? '已批准执行' : '已拒绝执行'} · <code>${escapeHtml(ap.tool_name)}</code></span></div>` +
             `<span class="badge ${ok ? 'badge-emerald' : 'badge-rose'}">审批人: ${escapeHtml(ap.decision.reviewer)}</span>` +
           `</div>` +
           (ap.decision.note ? `<div class="muted-text">备注: ${escapeHtml(ap.decision.note)}</div>` : '') +
@@ -2377,7 +3024,7 @@ function renderAssistantMessageHtml(msg) {
       parts.push(
         `<div class="inline-gov-card" data-approval-card="${escapeHtml(ap.approval_id)}">` +
           `<div class="inline-gov-header">` +
-            `<div class="inline-gov-title">🛡️ 高危操作等待人工审批 · <code>${escapeHtml(ap.tool_name)}</code></div>` +
+            `<div class="inline-gov-title">${iconSvg('shield', 15)}<span>高危操作等待人工审批 · <code>${escapeHtml(ap.tool_name)}</code></span></div>` +
             `<span class="badge badge-amber">${escapeHtml(ap.approval_id)}</span>` +
           `</div>` +
           `<div class="muted-text">` +
@@ -2388,8 +3035,8 @@ function renderAssistantMessageHtml(msg) {
           `<pre class="inline-gov-args">${escapeHtml(prettyJson(ap.arguments))}</pre>` +
           `<div class="inline-gov-controls">` +
             `<input type="text" class="text-input input-xs" data-approval-note="${escapeHtml(ap.approval_id)}" value="${escapeHtml(savedNote)}" placeholder="审批意见（可选）..." />` +
-            `<button type="button" class="btn btn-emerald btn-sm" data-action="resolve-approval" data-aid="${escapeHtml(ap.approval_id)}" data-approved="true">✓ 批准执行</button>` +
-            `<button type="button" class="btn btn-danger btn-sm" data-action="resolve-approval" data-aid="${escapeHtml(ap.approval_id)}" data-approved="false">✕ 拒绝</button>` +
+            `<button type="button" class="btn btn-emerald btn-sm" data-action="resolve-approval" data-aid="${escapeHtml(ap.approval_id)}" data-approved="true">${iconSvg('check', 13)}<span>批准执行</span></button>` +
+            `<button type="button" class="btn btn-danger btn-sm" data-action="resolve-approval" data-aid="${escapeHtml(ap.approval_id)}" data-approved="false">${iconSvg('x', 13)}<span>拒绝</span></button>` +
             `<button type="button" class="btn btn-ghost btn-xs" data-action="open-auth">切换审批人账号</button>` +
           `</div>` +
         `</div>`
@@ -2404,7 +3051,7 @@ function renderAssistantMessageHtml(msg) {
       const free = q.answerSummary.free_text || '';
       parts.push(
         `<div class="inline-question-card answered">` +
-          `<div class="question-title">💬 已确认澄清：${escapeHtml(q.question)}</div>` +
+          `<div class="question-title">${iconSvg('message', 15)}<span>已确认澄清：${escapeHtml(q.question)}</span></div>` +
           `<div class="muted-text">回答：${escapeHtml([picks, free].filter(Boolean).join(' · ') || '已提交')} (${escapeHtml(q.answerSummary.answered_by)})</div>` +
         `</div>`
       );
@@ -2423,7 +3070,7 @@ function renderAssistantMessageHtml(msg) {
         .join('');
       parts.push(
         `<div class="inline-question-card">` +
-          `<div class="question-title">❓ 智能体请求澄清：${escapeHtml(q.question)}</div>` +
+          `<div class="question-title">${iconSvg('help', 15)}<span>智能体请求澄清：${escapeHtml(q.question)}</span></div>` +
           (optsHtml ? `<div class="question-options">${optsHtml}</div>` : '') +
           `<div class="inline-gov-controls">` +
             (q.allow_free_text
@@ -2701,7 +3348,7 @@ function normalizeManifestTab(raw, idx) {
     plugin: String(raw.plugin || raw.plugin_name || id),
     title: String(raw.title || raw.label || raw.name || id),
     subtitle: String(raw.subtitle || raw.description || `插件扩展管理 (${endpoint || id})`),
-    icon: String(raw.icon || '🧩'),
+    icon: raw.icon ? String(raw.icon) : '',
     endpoint,
     test_endpoint: raw.test_endpoint ? String(raw.test_endpoint).trim() : '',
     delete_endpoint: raw.delete_endpoint ? String(raw.delete_endpoint).trim() : '',
@@ -2734,7 +3381,7 @@ function renderPluginSidebarTabs() {
     .map(
       (tab) =>
         `<button type="button" class="admin-tab-btn ${state.adminTab === tab.tabKey ? 'active' : ''}" data-admin-tab="${escapeHtml(tab.tabKey)}">` +
-          `<span class="tab-ico">${escapeHtml(tab.icon)}</span>` +
+          `<span class="tab-ico" aria-hidden="true">${iconSvg('puzzle', 16)}</span>` +
           `<span class="tab-label">${escapeHtml(tab.title)}</span>` +
         `</button>`
     )
@@ -2987,22 +3634,93 @@ function renderOverviewTab() {
     deptRows = `<tr><td colspan="5" class="muted-text">今日暂无部门 Token 消耗记录</td></tr>`;
   }
 
+  let totalPromptTok = 0;
+  let totalCompTok = 0;
+  for (const [, stats] of byDept) {
+    totalPromptTok += Number(stats?.prompt_tokens || 0);
+    totalCompTok += Number(stats?.completion_tokens || 0);
+  }
+  const totalTok = Number(usage?.total_tokens || totalPromptTok + totalCompTok || 0);
+  const promptPct = totalTok > 0
+    ? Math.min(100, Math.round((totalPromptTok / totalTok) * 100))
+    : 0;
+  const compPct = totalTok > 0
+    ? Math.min(100 - promptPct, Math.round((totalCompTok / totalTok) * 100))
+    : 0;
+  const healthyRoutes = routes.filter((r) => r.state !== 'open').length;
+
   container.innerHTML =
     `<div class="kpi-grid">` +
-      `<div class="kpi-card"><span class="kpi-label">会话总数</span><span class="kpi-value">${formatNumber(ov.sessions_count)}</span><span class="kpi-sub">Journal: ${escapeHtml(ov.journal_backend)}</span></div>` +
-      `<div class="kpi-card"><span class="kpi-label">知识库文档</span><span class="kpi-value">${formatNumber(ov.documents_count)}</span><span class="kpi-sub">Vector: ${escapeHtml(ov.vector_store)}</span></div>` +
-      `<div class="kpi-card"><span class="kpi-label">已注册工具 / Skills</span><span class="kpi-value">${formatNumber(ov.tools_count)} / ${formatNumber(ov.skills_count)}</span><span class="kpi-sub">Sandbox: ${escapeHtml(ov.sandbox_provider)}</span></div>` +
-      `<div class="kpi-card"><span class="kpi-label">待人工审批</span><span class="kpi-value ${Number(ov.pending_approvals_count) > 0 ? 'text-amber' : ''}">${formatNumber(ov.pending_approvals_count)}</span><span class="kpi-sub">Four-Eyes SoD: ${ov.enforce_four_eyes ? '启用' : '关闭'}</span></div>` +
-      `<div class="kpi-card"><span class="kpi-label">定时任务 / 凭证目标</span><span class="kpi-value">${formatNumber(ov.scheduled_tasks_count)} / ${formatNumber(ov.credential_targets_count)}</span><span class="kpi-sub">Profile: ${escapeHtml(ov.profile)}</span></div>` +
-      `<div class="kpi-card"><span class="kpi-label">今日 FinOps 费用</span><span class="kpi-value text-emerald">$${Number(usage?.total_cost_usd || 0).toFixed(4)}</span><span class="kpi-sub">${formatNumber(usage?.total_tokens || 0)} Tokens</span></div>` +
+      `<div class="kpi-card kpi-featured spotlight-card">` +
+        `<div class="kpi-card-top">` +
+          `<span class="kpi-label">${iconSvg('dollar', 14)}<span>今日 FinOps 费用</span></span>` +
+          `<span class="badge badge-emerald"><span class="status-dot dot-live"></span>实时核算</span>` +
+        `</div>` +
+        `<span class="kpi-value text-emerald tabular-nums">$${Number(usage?.total_cost_usd || 0).toFixed(4)}</span>` +
+        `<div class="finops-bar-wrap">` +
+          `<div class="finops-bar-track">` +
+            `<span class="finops-bar-seg-prompt" style="width:${promptPct}%"></span>` +
+            `<span class="finops-bar-seg-comp" style="width:${compPct}%"></span>` +
+          `</div>` +
+          `<div class="finops-bar-legend">` +
+            `<span>${formatNumber(totalTok)} Tokens</span>` +
+            `<span>P ${promptPct}% / C ${compPct}%</span>` +
+          `</div>` +
+        `</div>` +
+      `</div>` +
+
+      `<div class="kpi-card spotlight-card">` +
+        `<div class="kpi-card-top">` +
+          `<span class="kpi-label">${iconSvg('message', 14)}<span>会话总数</span></span>` +
+          `<span class="badge badge-slate">${escapeHtml(ov.journal_backend)}</span>` +
+        `</div>` +
+        `<span class="kpi-value tabular-nums">${formatNumber(ov.sessions_count)}</span>` +
+        `<span class="kpi-sub">事件日志后端: ${escapeHtml(ov.journal_backend)}</span>` +
+      `</div>` +
+
+      `<div class="kpi-card spotlight-card">` +
+        `<div class="kpi-card-top">` +
+          `<span class="kpi-label">${iconSvg('shield', 14)}<span>待人工审批</span></span>` +
+          `<span class="badge ${Number(ov.pending_approvals_count) > 0 ? 'badge-amber' : 'badge-emerald'}">${ov.enforce_four_eyes ? '4-Eyes SoD' : 'Dev'}</span>` +
+        `</div>` +
+        `<span class="kpi-value tabular-nums ${Number(ov.pending_approvals_count) > 0 ? 'text-amber' : ''}">${formatNumber(ov.pending_approvals_count)}</span>` +
+        `<span class="kpi-sub">四眼原则 SoD: ${ov.enforce_four_eyes ? '强制启用' : '开发模式'}</span>` +
+      `</div>` +
+
+      `<div class="kpi-card spotlight-card">` +
+        `<div class="kpi-card-top">` +
+          `<span class="kpi-label">${iconSvg('book', 14)}<span>知识库文档</span></span>` +
+          `<span class="badge badge-cyan">${escapeHtml(ov.vector_store)}</span>` +
+        `</div>` +
+        `<span class="kpi-value tabular-nums">${formatNumber(ov.documents_count)}</span>` +
+        `<span class="kpi-sub">Hybrid RAG 检索引擎</span>` +
+      `</div>` +
+
+      `<div class="kpi-card spotlight-card">` +
+        `<div class="kpi-card-top">` +
+          `<span class="kpi-label">${iconSvg('puzzle', 14)}<span>已注册工具 / Skills</span></span>` +
+          `<span class="badge badge-violet">${escapeHtml(ov.sandbox_provider)}</span>` +
+        `</div>` +
+        `<span class="kpi-value tabular-nums">${formatNumber(ov.tools_count)} / ${formatNumber(ov.skills_count)}</span>` +
+        `<span class="kpi-sub">沙箱执行层: ${escapeHtml(ov.sandbox_provider)}</span>` +
+      `</div>` +
+
+      `<div class="kpi-card spotlight-card">` +
+        `<div class="kpi-card-top">` +
+          `<span class="kpi-label">${iconSvg('clock', 14)}<span>定时任务 / 凭证目标</span></span>` +
+          `<span class="badge badge-indigo">${escapeHtml(ov.profile)}</span>` +
+        `</div>` +
+        `<span class="kpi-value tabular-nums">${formatNumber(ov.scheduled_tasks_count)} / ${formatNumber(ov.credential_targets_count)}</span>` +
+        `<span class="kpi-sub">模型路由健康: ${routes.length ? `${healthyRoutes}/${routes.length}` : '默认路由'}</span>` +
+      `</div>` +
     `</div>` +
 
     `<div class="panel-card">` +
       `<div class="panel-header">` +
-        `<h3 class="panel-title">🏗️ 基础设施拓扑 &amp; 插件状态</h3>` +
+        `<h3 class="panel-title">${iconSvg('server', 15)}<span>基础设施拓扑 &amp; 插件状态</span></h3>` +
         `<div class="btn-row">` +
-          `<a href="/metrics" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-xs">打开 Prometheus /metrics ↗</a>` +
-          `<a href="/health" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs">/health JSON ↗</a>` +
+          `<a href="/metrics" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-xs">Prometheus /metrics ${iconSvg('arrowUpRight', 12)}</a>` +
+          `<a href="/health" target="_blank" rel="noopener noreferrer" class="btn btn-ghost btn-xs">/health JSON ${iconSvg('arrowUpRight', 12)}</a>` +
         `</div>` +
       `</div>` +
       `<div class="panel-body">` +
@@ -3015,14 +3733,16 @@ function renderOverviewTab() {
           `<div class="topo-item"><div class="topo-k">代码执行沙箱</div><div class="topo-v">${escapeHtml(ov.sandbox_provider)}</div></div>` +
         `</div>` +
         `<div style="margin-top:12px" class="chips-row">` +
-          `<span class="muted-text">已挂载插件:</span>` +
-          plugins.map((pl) => `<span class="badge badge-blue">${escapeHtml(pl)}</span>`).join('') +
+          `<span class="muted-text">已挂载插件 (${plugins.length}):</span>` +
+          (plugins.length
+            ? plugins.map((pl) => `<span class="badge badge-blue">${iconSvg('plug', 11)} ${escapeHtml(pl)}</span>`).join('')
+            : '<span class="muted-text">无</span>') +
         `</div>` +
       `</div>` +
     `</div>` +
 
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">🚦 多模型路由健康度与熔断器</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('activity', 15)}<span>多模型路由健康度与熔断器</span></h3></div>` +
       `<div class="table-scroll">` +
         `<table class="data-table">` +
           `<thead><tr><th>路由名</th><th>层级</th><th>优先级 / 权重</th><th>熔断状态</th><th>成功 / 失败</th><th>最近错误</th></tr></thead>` +
@@ -3033,7 +3753,7 @@ function renderOverviewTab() {
 
     `<div class="panel-card">` +
       `<div class="panel-header">` +
-        `<h3 class="panel-title">💰 部门级 FinOps 用量核算 (${escapeHtml(usage?.date || '今日')})</h3>` +
+        `<h3 class="panel-title">${iconSvg('dollar', 15)}<span>部门级 FinOps 用量核算 (${escapeHtml(usage?.date || '今日')})</span></h3>` +
         (usage?.rpm_limit ? `<span class="badge badge-slate">RPM 限流: ${escapeHtml(usage.rpm_limit)}/min</span>` : '') +
       `</div>` +
       (state.adminData.usageError && !usage
@@ -3117,7 +3837,7 @@ function renderRagTab() {
   container.innerHTML =
     `<div class="panel-card">` +
       `<div class="panel-header">` +
-        `<h3 class="panel-title">📤 上传文档到企业知识库</h3>` +
+        `<h3 class="panel-title">${iconSvg('upload', 15)}<span>上传文档到企业知识库</span></h3>` +
         `<div class="btn-row">` +
           `<label class="muted-text" for="rag-visibility-select">可见范围</label>` +
           `<select id="rag-visibility-select" class="select-input select-sm">` +
@@ -3144,7 +3864,7 @@ function renderRagTab() {
     `</div>` +
 
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">📑 已索引文档列表 (${docs.length})</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('book', 15)}<span>已索引文档列表 (${docs.length})</span></h3></div>` +
       `<div class="table-scroll">` +
         `<table class="data-table">` +
           `<thead><tr><th>Doc ID</th><th>文档来源</th><th>租户</th><th>可见性</th><th>Parent / Chunks</th><th>摘要预览</th><th>操作</th></tr></thead>` +
@@ -3154,7 +3874,7 @@ function renderRagTab() {
     `</div>` +
 
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">🔎 Hybrid RAG 混合检索调试台</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('search', 15)}<span>Hybrid RAG 混合检索调试台</span></h3></div>` +
       `<div class="panel-body">` +
         `<form id="form-rag-search" class="btn-row" style="margin-bottom:14px">` +
           `<input type="text" id="rag-search-query" class="text-input" style="flex:1;min-width:220px" value="${escapeHtml(state.adminData.ragQuery)}" placeholder="例如：SF6 高压断路器紧急闭锁阈值是多少？" required />` +
@@ -3293,8 +4013,8 @@ function renderSkillsTab() {
   container.innerHTML =
     `<div class="panel-card">` +
       `<div class="panel-header">` +
-        `<h3 class="panel-title">🧩 Skill 就绪诊断与生命周期管理 (${skills.length})</h3>` +
-        `<button type="button" class="btn btn-primary btn-sm" data-action="reload-skills">↻ 热重载磁盘 Skills</button>` +
+        `<h3 class="panel-title">${iconSvg('puzzle', 15)}<span>Skill 就绪诊断与生命周期管理 (${skills.length})</span></h3>` +
+        `<button type="button" class="btn btn-primary btn-sm" data-action="reload-skills">${iconSvg('refresh', 13)}<span>热重载磁盘 Skills</span></button>` +
       `</div>` +
       `<div class="table-scroll">` +
         `<table class="data-table">` +
@@ -3371,7 +4091,7 @@ function renderMcpTab() {
 
   container.innerHTML =
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">🔌 动态挂载外部 Streamable HTTP MCP 服务器</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('plug', 15)}<span>动态挂载外部 Streamable HTTP MCP 服务器</span></h3></div>` +
       `<form id="form-mount-mcp" class="panel-body">` +
         `<div class="form-grid-2">` +
           `<div class="form-group"><label for="mcp-name">服务器名称</label><input type="text" id="mcp-name" class="text-input" placeholder="如 erp_gateway" required /></div>` +
@@ -3384,7 +4104,7 @@ function renderMcpTab() {
     `</div>` +
 
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">🛰️ 已挂载 MCP 服务器 (${state.adminData.mcpServers.length})</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('server', 15)}<span>已挂载 MCP 服务器 (${state.adminData.mcpServers.length})</span></h3></div>` +
       `<div class="table-scroll">` +
         `<table class="data-table">` +
           `<thead><tr><th>名称</th><th>传输协议</th><th>Endpoint</th><th>命名空间前缀</th><th>状态</th><th>挂载工具</th></tr></thead>` +
@@ -3395,7 +4115,7 @@ function renderMcpTab() {
 
     `<div class="panel-card">` +
       `<div class="panel-header">` +
-        `<h3 class="panel-title">🧰 已注册工具目录 (${filteredTools.length} / ${state.adminData.tools.length})</h3>` +
+        `<h3 class="panel-title">${iconSvg('wrench', 15)}<span>已注册工具目录 (${filteredTools.length} / ${state.adminData.tools.length})</span></h3>` +
         `<input type="search" id="admin-tool-filter" class="text-input input-xs" style="width:240px" value="${escapeHtml(state.adminData.toolFilter)}" placeholder="按工具名或描述筛选..." />` +
       `</div>` +
       `<div class="table-scroll">` +
@@ -3502,7 +4222,7 @@ function renderGovernanceTab() {
             (ap) =>
               `<div class="approval-card">` +
                 `<div class="inline-gov-header">` +
-                  `<div class="inline-gov-title">🛡️ ${escapeHtml(ap.tool_name)} <span class="badge badge-amber">${escapeHtml(ap.approval_id)}</span></div>` +
+                  `<div class="inline-gov-title">${iconSvg('shield', 15)}<span>${escapeHtml(ap.tool_name)}</span><span class="badge badge-amber">${escapeHtml(ap.approval_id)}</span></div>` +
                   `<div class="chips-row">` +
                     `<span class="badge badge-blue">租户: ${escapeHtml(ap.tenant_id || 'default')}</span>` +
                     `<span class="badge badge-slate">申请人: ${escapeHtml(ap.requester_id || ap.requester || 'anonymous')}</span>` +
@@ -3513,8 +4233,8 @@ function renderGovernanceTab() {
                 `<pre class="inline-gov-args">${escapeHtml(prettyJson(ap.arguments))}</pre>` +
                 `<div class="inline-gov-controls">` +
                   `<input type="text" class="text-input input-xs" data-approval-note="${escapeHtml(ap.approval_id)}" value="${escapeHtml(state.approvalNotes[ap.approval_id] || '')}" placeholder="输入审批意见..." />` +
-                  `<button type="button" class="btn btn-emerald btn-sm" data-action="resolve-approval" data-aid="${escapeHtml(ap.approval_id)}" data-approved="true">✓ 批准 (Approve)</button>` +
-                  `<button type="button" class="btn btn-danger btn-sm" data-action="resolve-approval" data-aid="${escapeHtml(ap.approval_id)}" data-approved="false">✕ 拒绝 (Reject)</button>` +
+                  `<button type="button" class="btn btn-emerald btn-sm" data-action="resolve-approval" data-aid="${escapeHtml(ap.approval_id)}" data-approved="true">${iconSvg('check', 13)}<span>批准 (Approve)</span></button>` +
+                  `<button type="button" class="btn btn-danger btn-sm" data-action="resolve-approval" data-aid="${escapeHtml(ap.approval_id)}" data-approved="false">${iconSvg('x', 13)}<span>拒绝 (Reject)</span></button>` +
                 `</div>` +
               `</div>`
           )
@@ -3580,7 +4300,7 @@ function renderGovernanceTab() {
   container.innerHTML =
     `<div class="panel-card">` +
       `<div class="panel-header">` +
-        `<h3 class="panel-title">📥 Supervisor 人工审批队列 (${approvals.length})</h3>` +
+        `<h3 class="panel-title">${iconSvg('inbox', 15)}<span>Supervisor 人工审批队列 (${approvals.length})</span></h3>` +
         `<span class="badge ${state.auth?.enforce_four_eyes ? 'badge-amber' : 'badge-slate'}">四眼原则 SoD: ${state.auth?.enforce_four_eyes ? '已强制启用（申请人不可自批）' : '开发模式'}</span>` +
       `</div>` +
       `<div class="panel-body">${approvalsHtml}</div>` +
@@ -3588,7 +4308,7 @@ function renderGovernanceTab() {
 
     `<div class="panel-card">` +
       `<div class="panel-header">` +
-        `<h3 class="panel-title">⚖️ 动态访问控制策略 (ACP)</h3>` +
+        `<h3 class="panel-title">${iconSvg('scale', 15)}<span>动态访问控制策略 (ACP)</span></h3>` +
         `<span class="badge badge-slate">默认动作: ${escapeHtml(state.adminData.policies?.default_action || 'allow')}</span>` +
       `</div>` +
       (state.adminData.policiesError
@@ -3600,7 +4320,7 @@ function renderGovernanceTab() {
             `</table>` +
           `</div>` +
           `<form id="form-add-policy" class="panel-body" style="border-top:1px solid var(--border-subtle)">` +
-            `<div class="section-head"><h4>＋ 热新增 ACP 策略规则</h4></div>` +
+            `<div class="section-head"><h4 class="heading-with-ico">${iconSvg('plus', 14)}<span>热新增 ACP 策略规则</span></h4></div>` +
             `<div class="form-grid-3">` +
               `<div class="form-group"><label for="pol-id">规则 ID</label><input type="text" id="pol-id" class="text-input" placeholder="如 block_prod_drop" required /></div>` +
               `<div class="form-group"><label for="pol-mode">执行模式</label><select id="pol-mode" class="select-input"><option value="enforce">enforce（强制）</option><option value="audit">audit（影子审计）</option></select></div>` +
@@ -3614,7 +4334,7 @@ function renderGovernanceTab() {
     `</div>` +
 
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">🚧 前置话题准入护栏 (Topic Admission Guard)</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('filter', 15)}<span>前置话题准入护栏 (Topic Admission Guard)</span></h3></div>` +
       (state.adminData.topicsError
         ? `<div class="panel-body">${renderRbacNotice(state.adminData.topicsError)}</div>`
         : `<div class="table-scroll">` +
@@ -3624,7 +4344,7 @@ function renderGovernanceTab() {
             `</table>` +
           `</div>` +
           `<form id="form-add-topic" class="panel-body" style="border-top:1px solid var(--border-subtle)">` +
-            `<div class="section-head"><h4>＋ 新增话题准入规则</h4></div>` +
+            `<div class="section-head"><h4 class="heading-with-ico">${iconSvg('plus', 14)}<span>新增话题准入规则</span></h4></div>` +
             `<div class="form-grid-3">` +
               `<div class="form-group"><label for="top-id">规则 ID</label><input type="text" id="top-id" class="text-input" placeholder="如 block_stock_tips" required /></div>` +
               `<div class="form-group"><label for="top-action">动作</label><select id="top-action" class="select-input"><option value="block">block（拦截）</option><option value="redirect">redirect（引导重定向）</option><option value="allow">allow（放行白名单）</option></select></div>` +
@@ -3637,7 +4357,7 @@ function renderGovernanceTab() {
     `</div>` +
 
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">🔐 零信任凭证中继目标 (Zero-Trust Credential Relay)</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('lock', 15)}<span>零信任凭证中继目标 (Zero-Trust Credential Relay)</span></h3></div>` +
       (state.adminData.credentialsError
         ? `<div class="panel-body">${renderRbacNotice(state.adminData.credentialsError)}</div>`
         : `<div class="table-scroll">` +
@@ -3647,7 +4367,7 @@ function renderGovernanceTab() {
             `</table>` +
           `</div>` +
           `<form id="form-add-cred" class="panel-body" style="border-top:1px solid var(--border-subtle)">` +
-            `<div class="section-head"><h4>＋ 注册零信任凭证目标（明文仅存宿主机，永不下发沙箱）</h4></div>` +
+            `<div class="section-head"><h4 class="heading-with-ico">${iconSvg('plus', 14)}<span>注册零信任凭证目标（明文仅存宿主机，永不下发沙箱）</span></h4></div>` +
             `<div class="form-grid-3">` +
               `<div class="form-group"><label for="cred-name">目标名称</label><input type="text" id="cred-name" class="text-input" placeholder="如 github_api" required /></div>` +
               `<div class="form-group"><label for="cred-secret">上游密钥值</label><input type="password" id="cred-secret" class="text-input" placeholder="ghp_... / sk-..." required /></div>` +
@@ -3812,7 +4532,7 @@ function renderMemoriesTab() {
 
   container.innerHTML =
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">➕ 写入长期项目 / 全局记忆</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('plus', 15)}<span>写入长期项目 / 全局记忆</span></h3></div>` +
       `<form id="form-create-memory" class="panel-body">` +
         `<div class="form-group"><label for="mem-content">记忆内容</label><textarea id="mem-content" class="text-input" rows="2" placeholder="例如：金山石化 A 区优先使用二级降温预案，联系人值班室分机 8021" required></textarea></div>` +
         `<div class="form-grid-3">` +
@@ -3829,7 +4549,7 @@ function renderMemoriesTab() {
 
     `<div class="panel-card">` +
       `<div class="panel-header">` +
-        `<h3 class="panel-title">🧠 已存储长期记忆 (${memories.length})</h3>` +
+        `<h3 class="panel-title">${iconSvg('brain', 15)}<span>已存储长期记忆 (${memories.length})</span></h3>` +
         `<form id="form-search-memory" class="btn-row">` +
           `<input type="search" id="mem-search-input" class="text-input input-xs" style="width:220px" value="${escapeHtml(state.adminData.memoryQuery)}" placeholder="双语关键词召回..." />` +
           `<button type="submit" class="btn btn-secondary btn-xs">检索</button>` +
@@ -3909,7 +4629,7 @@ function renderSchedulerTab() {
               ? `每 ${t.interval_seconds}s`
               : '手动';
           const artBtn = t.last_artifact_id
-            ? `<button type="button" class="btn btn-emerald btn-xs" data-action="inspect-artifact" data-aid="${escapeHtml(t.last_artifact_id)}">📦 ${escapeHtml(t.last_artifact_id)}</button>`
+            ? `<button type="button" class="btn btn-emerald btn-xs" data-action="inspect-artifact" data-aid="${escapeHtml(t.last_artifact_id)}">${iconSvg('box', 12)}<span>${escapeHtml(t.last_artifact_id)}</span></button>`
             : '<span class="muted-text">—</span>';
           return (
             `<tr>` +
@@ -3920,7 +4640,7 @@ function renderSchedulerTab() {
               `<td>${artBtn}</td>` +
               `<td>` +
                 `<div class="btn-row">` +
-                  `<button type="button" class="btn btn-primary btn-xs" data-action="run-task-now" data-tid="${escapeHtml(t.task_id)}">▶ 立即执行</button>` +
+                  `<button type="button" class="btn btn-primary btn-xs" data-action="run-task-now" data-tid="${escapeHtml(t.task_id)}">${iconSvg('play', 11)}<span>立即执行</span></button>` +
                   `<button type="button" class="btn btn-danger-ghost btn-xs" data-action="delete-task" data-tid="${escapeHtml(t.task_id)}">删除</button>` +
                 `</div>` +
               `</td>` +
@@ -3935,7 +4655,7 @@ function renderSchedulerTab() {
         .map((r) => {
           const durMs = Math.max(0, Number(r.finished_at_ms || 0) - Number(r.started_at_ms || 0));
           const artBtn = r.artifact_id
-            ? `<button type="button" class="btn btn-emerald btn-xs" data-action="inspect-artifact" data-aid="${escapeHtml(r.artifact_id)}">📦 查看产物</button>`
+            ? `<button type="button" class="btn btn-emerald btn-xs" data-action="inspect-artifact" data-aid="${escapeHtml(r.artifact_id)}">${iconSvg('box', 12)}<span>查看产物</span></button>`
             : '—';
           return (
             `<tr>` +
@@ -3953,7 +4673,7 @@ function renderSchedulerTab() {
 
   container.innerHTML =
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">➕ 创建定时自治巡检任务</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('plus', 15)}<span>创建定时自治巡检任务</span></h3></div>` +
       `<form id="form-create-task" class="panel-body">` +
         `<div class="form-grid-3">` +
           `<div class="form-group"><label for="task-name">任务名称</label><input type="text" id="task-name" class="text-input" placeholder="如：每日高危故障SQL巡检" required /></div>` +
@@ -3966,7 +4686,7 @@ function renderSchedulerTab() {
     `</div>` +
 
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">⏱️ 定时自治任务列表 (${tasks.length})</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('clock', 15)}<span>定时自治任务列表 (${tasks.length})</span></h3></div>` +
       `<div class="table-scroll">` +
         `<table class="data-table">` +
           `<thead><tr><th>任务名称</th><th>调度策略</th><th>Prompt</th><th>运行统计</th><th>最新产物</th><th>操作</th></tr></thead>` +
@@ -3976,7 +4696,7 @@ function renderSchedulerTab() {
     `</div>` +
 
     `<div class="panel-card">` +
-      `<div class="panel-header"><h3 class="panel-title">📜 最近执行日志 (${runs.length})</h3></div>` +
+      `<div class="panel-header"><h3 class="panel-title">${iconSvg('list', 15)}<span>最近执行日志 (${runs.length})</span></h3></div>` +
       `<div class="table-scroll">` +
         `<table class="data-table">` +
           `<thead><tr><th>Run ID</th><th>Task ID</th><th>状态</th><th>耗时 / 时间</th><th>输出摘要 / 错误</th><th>产物</th></tr></thead>` +
@@ -4225,7 +4945,7 @@ function renderPluginTab(tab) {
           const actionBtns = [];
           if (allowTest && itemId) {
             actionBtns.push(
-              `<button type="button" class="btn btn-secondary btn-xs" data-action="plugin-test-item" data-tab-id="${escapeHtml(tab.id)}" data-item-id="${escapeHtml(itemId)}">▶ 测试</button>`
+              `<button type="button" class="btn btn-secondary btn-xs" data-action="plugin-test-item" data-tab-id="${escapeHtml(tab.id)}" data-item-id="${escapeHtml(itemId)}">${iconSvg('play', 11)}<span>测试</span></button>`
             );
           }
           if (allowDelete && itemId) {
@@ -4242,7 +4962,7 @@ function renderPluginTab(tab) {
     fields.length > 0
       ? `<div class="panel-card">` +
           `<div class="panel-header">` +
-            `<h3 class="panel-title">➕ 新增 ${escapeHtml(tab.title)}</h3>` +
+            `<h3 class="panel-title">${iconSvg('plus', 15)}<span>新增 ${escapeHtml(tab.title)}</span></h3>` +
             `<span class="mono-chip">${escapeHtml(tab.endpoint)}</span>` +
           `</div>` +
           `<form id="form-plugin-create" class="panel-body" data-plugin-tab-id="${escapeHtml(tab.id)}">` +
@@ -4259,7 +4979,7 @@ function renderPluginTab(tab) {
     formCardHtml +
     `<div class="panel-card">` +
       `<div class="panel-header">` +
-        `<h3 class="panel-title">${escapeHtml(tab.icon)} ${escapeHtml(tab.title)}列表 (${items.length})</h3>` +
+        `<h3 class="panel-title">${iconSvg('puzzle', 15)}<span>${escapeHtml(tab.title)}列表 (${items.length})</span></h3>` +
         `<span class="badge badge-indigo">Plugin: ${escapeHtml(tab.plugin)}</span>` +
       `</div>` +
       `<div class="table-scroll">` +
@@ -4400,6 +5120,97 @@ function wireGlobalEventHandlers() {
   document.getElementById('nav-mode-chat')?.addEventListener('click', () => switchMode('chat'));
   document.getElementById('nav-mode-admin')?.addEventListener('click', () => switchMode('admin'));
 
+  // Dual Theme Switcher (Light / Dark / System with View Transitions reveal)
+  document.getElementById('theme-switcher')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-theme-choice]');
+    if (!btn) return;
+    applyThemeAndStyle({ themePref: btn.dataset.themeChoice, event: e });
+  });
+
+  // StyleKit 5-Skin Switcher Popover
+  const styleBtn = document.getElementById('btn-style-picker');
+  const stylePop = document.getElementById('style-picker-popover');
+  const styleWrap = document.getElementById('style-picker-wrap');
+  styleBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!stylePop) return;
+    const willOpen = stylePop.classList.contains('hidden');
+    stylePop.classList.toggle('hidden', !willOpen);
+    styleBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  });
+  stylePop?.addEventListener('click', (e) => {
+    const opt = e.target.closest('[data-style-choice]');
+    if (!opt) return;
+    const styleId = opt.dataset.styleChoice;
+    closeStylePickerPopover();
+    applyThemeAndStyle({ style: styleId, event: e });
+    const skin = getSkinById(styleId);
+    showToast(`已切换至「${skin.name}」皮肤`, 'success', 2000);
+  });
+  document.addEventListener('click', (e) => {
+    if (stylePop && !stylePop.classList.contains('hidden') && styleWrap && !styleWrap.contains(e.target)) {
+      closeStylePickerPopover();
+    }
+  });
+
+  // Global Command Palette (⌘K / Ctrl+K)
+  document.getElementById('btn-open-cmdk')?.addEventListener('click', openCmdk);
+  const cmdkInput = document.getElementById('cmdk-input');
+  const cmdkResults = document.getElementById('cmdk-results');
+  cmdkInput?.addEventListener('input', (e) => {
+    state.cmdkQuery = e.target.value;
+    state.cmdkSelectedIdx = 0;
+    renderCmdkResults();
+  });
+  cmdkInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (state.cmdkItems.length > 0) {
+        state.cmdkSelectedIdx = (state.cmdkSelectedIdx + 1) % state.cmdkItems.length;
+        renderCmdkResults();
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (state.cmdkItems.length > 0) {
+        state.cmdkSelectedIdx = (state.cmdkSelectedIdx - 1 + state.cmdkItems.length) % state.cmdkItems.length;
+        renderCmdkResults();
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      executeCmdkItem(state.cmdkSelectedIdx);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeCmdk();
+    }
+  });
+  cmdkResults?.addEventListener('click', (e) => {
+    const itemBtn = e.target.closest('[data-cmdk-idx]');
+    if (!itemBtn) return;
+    executeCmdkItem(Number(itemBtn.dataset.cmdkIdx));
+  });
+  cmdkResults?.addEventListener('pointermove', (e) => {
+    const itemBtn = e.target.closest('[data-cmdk-idx]');
+    if (!itemBtn) return;
+    const idx = Number(itemBtn.dataset.cmdkIdx);
+    if (idx !== state.cmdkSelectedIdx) {
+      state.cmdkSelectedIdx = idx;
+      cmdkResults.querySelectorAll('.cmdk-item').forEach((el, i) => {
+        const isSel = i === idx;
+        el.classList.toggle('selected', isSel);
+        el.setAttribute('aria-selected', isSel ? 'true' : 'false');
+      });
+    }
+  });
+
+  // Mouse-tracking Radial Spotlight Hover on Bento Cards
+  document.addEventListener('pointermove', (e) => {
+    const card = e.target?.closest?.('.spotlight-card');
+    if (!card) return;
+    const rect = card.getBoundingClientRect();
+    card.style.setProperty('--mx', `${(e.clientX - rect.left).toFixed(1)}px`);
+    card.style.setProperty('--my', `${(e.clientY - rect.top).toFixed(1)}px`);
+  }, { passive: true });
+
   // Mobile sidebar toggle
   document.getElementById('btn-toggle-sidebar')?.addEventListener('click', () => {
     document.getElementById('chat-sidebar')?.classList.toggle('open-mobile');
@@ -4455,19 +5266,33 @@ function wireGlobalEventHandlers() {
     await handleLogout();
   });
 
-  // Close modals via [data-close-modal], backdrop click, or Escape
+  // Close modals via [data-close-modal], backdrop click, or Escape; toggle ⌘K / Ctrl+K
   document.querySelectorAll('[data-close-modal]').forEach((btn) => {
     btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
   });
   document.querySelectorAll('.modal-backdrop').forEach((backdrop) => {
     backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop) backdrop.classList.add('hidden');
+      if (e.target === backdrop) {
+        if (backdrop.id === 'modal-cmdk') {
+          closeCmdk();
+        } else {
+          backdrop.classList.add('hidden');
+        }
+      }
     });
   });
   document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (state.cmdkOpen) closeCmdk();
+      else openCmdk();
+      return;
+    }
     if (e.key === 'Escape') {
+      if (state.cmdkOpen) closeCmdk();
       document.querySelectorAll('.modal-backdrop:not(.hidden)').forEach((m) => m.classList.add('hidden'));
       document.getElementById('branch-create-popover')?.classList.add('hidden');
+      closeStylePickerPopover();
     }
   });
 
@@ -4907,12 +5732,14 @@ function wireGlobalEventHandlers() {
  * ============================================================================ */
 
 async function bootstrap() {
+  initThemeAndStyleEngine();
   wireGlobalEventHandlers();
   applyDrawerVisibility();
   renderChatToolbar();
   renderChatMessagesNow();
   renderEventWaterfallNow();
   updateComposerState();
+  syncAgentOrbState();
 
   await loadAuthMe();
   await Promise.allSettled([
@@ -4921,6 +5748,7 @@ async function bootstrap() {
     loadSessions(),
     refreshPendingApprovalsBadge(),
   ]);
+  syncAgentOrbState();
 }
 
 bootstrap();

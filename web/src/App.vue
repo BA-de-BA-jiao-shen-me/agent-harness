@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   useHarnessStream,
   type PluginAdminTab,
@@ -15,6 +15,196 @@ type AdminTab =
   | 'memories'
   | 'tasks'
   | 'plugins'
+
+type ThemePref = 'light' | 'dark' | 'system'
+type ResolvedTheme = 'light' | 'dark'
+type StylePreset = 'obsidian' | 'dopamine' | 'ink' | 'editorial' | 'control-room'
+type AgentOrbState = 'idle' | 'thinking' | 'tool' | 'approval' | 'verified'
+
+type ViewTransitionDoc = Document & {
+  startViewTransition?: (updateCallback: () => void) => { finished: Promise<void> }
+}
+
+interface StylePresetOption {
+  id: StylePreset
+  name: string
+  tagline: string
+  swatches: [string, string, string]
+}
+
+interface PresetCardItem {
+  id: string
+  tag: string
+  title: string
+  desc: string
+  prompt: string
+  tint: 1 | 2 | 3 | 4
+  spanClass: string
+}
+
+interface CmdkItem {
+  id: string
+  group: string
+  title: string
+  subtitle: string
+  keywords: string
+  swatches?: [string, string, string]
+  active?: boolean
+  action: () => void
+}
+
+const STYLE_PRESETS: StylePresetOption[] = [
+  {
+    id: 'obsidian',
+    name: '黑曜磨砂',
+    tagline: 'Linear × 液态玻璃',
+    swatches: ['#f3f5fa', '#4f46e5', '#0b1120'],
+  },
+  {
+    id: 'dopamine',
+    name: '多巴胺磨砂',
+    tagline: '暖桃冰蓝 × 墨黑胶囊',
+    swatches: ['#f9ebd7', '#dcecff', '#18181b'],
+  },
+  {
+    id: 'ink',
+    name: '中国水墨',
+    tagline: '宣纸淡墨 × 朱砂印泥',
+    swatches: ['#f4efe6', '#b83b2a', '#3f5e5a'],
+  },
+  {
+    id: 'editorial',
+    name: '暖纸杂志',
+    tagline: '温润衬线 × 陶土暖棕',
+    swatches: ['#faf8f5', '#c2593f', '#1f1d1a'],
+  },
+  {
+    id: 'control-room',
+    name: '极客驾驶舱',
+    tagline: '精密点阵 × 电光青紫',
+    swatches: ['#060913', '#06b6d4', '#8b5cf6'],
+  },
+]
+
+const META_THEME_COLORS: Record<ResolvedTheme, Record<StylePreset, string>> = {
+  light: {
+    obsidian: '#f3f5fa',
+    dopamine: '#f9ebd7',
+    ink: '#f4efe6',
+    editorial: '#faf8f5',
+    'control-room': '#f1f5f9',
+  },
+  dark: {
+    obsidian: '#080a10',
+    dopamine: '#0d0b16',
+    ink: '#111314',
+    editorial: '#161513',
+    'control-room': '#060913',
+  },
+}
+
+const PRESET_CARDS: PresetCardItem[] = [
+  {
+    id: 'rag-sf6',
+    tag: 'Hybrid RAG',
+    title: '变电规程精准检索',
+    desc: '穿透企业知识库与父子分块索引，精准定位 SF6 断路器闭锁压力阈值',
+    prompt: 'SF6 高压断路器闭锁压力阈值是多少 MPa？',
+    tint: 1,
+    spanClass: 'bento-span-7',
+  },
+  {
+    id: 'sql-faults',
+    tag: 'SQL Sandbox',
+    title: '多维故障指标分析',
+    desc: '在只读受控 SQL 沙箱中聚合统计各区域故障次数与总停机时长',
+    prompt: '用 SQL 统计各区域故障数和总停机时长',
+    tint: 2,
+    spanClass: 'bento-span-5',
+  },
+  {
+    id: 'hitl-approval',
+    tag: 'Four-Eyes HITL',
+    title: '高危告警人工审批流',
+    desc: '触发 ACP 动态策略拦截与主管跨账号四眼复核审批卡片',
+    prompt: '立即向值班群发送 INC-2026-01 高危紧急告警（测试人工审批）',
+    tint: 3,
+    spanClass: 'bento-span-5',
+  },
+  {
+    id: 'subagent-orch',
+    tag: 'Multi-Agent',
+    title: '多子代理协同排障',
+    desc: '编排 researcher 与 analyst 子代理并行排查高危隐患并汇总停机数据',
+    prompt: '委派 researcher 和 analyst 子代理排查高危隐患并统计停机时长',
+    tint: 4,
+    spanClass: 'bento-span-7',
+  },
+]
+
+const presets = PRESET_CARDS.map((card) => card.prompt)
+
+function isValidThemePref(val: string | undefined | null): val is ThemePref {
+  return val === 'light' || val === 'dark' || val === 'system'
+}
+
+function isValidStylePreset(val: string | undefined | null): val is StylePreset {
+  return (
+    val === 'obsidian' ||
+    val === 'dopamine' ||
+    val === 'ink' ||
+    val === 'editorial' ||
+    val === 'control-room'
+  )
+}
+
+function resolveThemeFromPref(pref: ThemePref): ResolvedTheme {
+  if (pref === 'light' || pref === 'dark') return pref
+  const prefersDark =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches)
+  return prefersDark ? 'dark' : 'light'
+}
+
+function readInitialThemePref(): ThemePref {
+  if (typeof document !== 'undefined') {
+    const attr = document.documentElement.dataset.themePref
+    if (isValidThemePref(attr)) return attr
+  }
+  try {
+    const saved = window.localStorage.getItem('pyharness_theme')
+    if (isValidThemePref(saved)) return saved
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'system'
+}
+
+function readInitialStylePreset(): StylePreset {
+  if (typeof document !== 'undefined') {
+    const attr = document.documentElement.dataset.style
+    if (isValidStylePreset(attr)) return attr
+  }
+  try {
+    const saved = window.localStorage.getItem('pyharness_style')
+    if (isValidStylePreset(saved)) return saved
+  } catch {
+    // Ignore storage access errors
+  }
+  return 'obsidian'
+}
+
+const themePref = ref<ThemePref>(readInitialThemePref())
+const resolvedTheme = ref<ResolvedTheme>(resolveThemeFromPref(themePref.value))
+const stylePreset = ref<StylePreset>(readInitialStylePreset())
+const showStyleMenu = ref(false)
+const styleMenuRef = ref<HTMLElement | null>(null)
+
+// Global Command Palette (⌘K / Ctrl+K)
+const showCmdk = ref(false)
+const cmdkQuery = ref('')
+const cmdkIndex = ref(0)
+const cmdkInputRef = ref<HTMLInputElement | null>(null)
 
 const initialSessionId = `web_${Math.random().toString(36).slice(2, 8)}`
 const appView = ref<AppView>('chat')
@@ -141,20 +331,13 @@ const {
   deletePluginItem,
 } = useHarnessStream(initialSessionId)
 
-const presets = [
-  'SF6 高压断路器闭锁压力阈值是多少 MPa？',
-  '用 SQL 统计各区域故障数和总停机时长',
-  '立即向值班群发送 INC-2026-01 高危紧急告警（测试人工审批）',
-  '委派 researcher 和 analyst 子代理排查高危隐患并统计停机时长',
-]
-
 const adminTabs: { id: AdminTab; label: string }[] = [
-  { id: 'overview', label: '📊 总览 & FinOps' },
-  { id: 'knowledge', label: '📚 知识库管理' },
-  { id: 'skills', label: '🧩 Skill 治理' },
-  { id: 'security', label: '🛡️ 安全策略 & 审批' },
-  { id: 'memories', label: '🧠 长期记忆' },
-  { id: 'tasks', label: '⏰ 定时任务' },
+  { id: 'overview', label: '总览 & FinOps' },
+  { id: 'knowledge', label: '知识库管理' },
+  { id: 'skills', label: 'Skill 治理' },
+  { id: 'security', label: '安全策略 & 审批' },
+  { id: 'memories', label: '长期记忆' },
+  { id: 'tasks', label: '定时任务' },
 ]
 
 const displayVersion = computed(() => {
@@ -163,11 +346,52 @@ const displayVersion = computed(() => {
   return clean.startsWith('v') ? clean : `v${clean}`
 })
 
+const currentStyleOption = computed<StylePresetOption>(() => {
+  return STYLE_PRESETS.find((s) => s.id === stylePreset.value) || STYLE_PRESETS[0]
+})
+
+const totalPendingApprovals = computed<number>(() => {
+  const fromInbox = approvalInbox.value.length
+  const fromOverview = adminOverview.value?.pending_approvals_count ?? 0
+  const fromInline = pendingApproval.value ? 1 : 0
+  return Math.max(fromInbox, fromOverview, fromInline)
+})
+
+const agentOrbState = computed<AgentOrbState>(() => {
+  if (pendingApproval.value) return 'approval'
+  if (isRunning.value) {
+    const latest = events.value[events.value.length - 1]
+    const evType = latest?.eventType || ''
+    if (
+      evType.includes('tool') ||
+      evType.includes('subagent') ||
+      evType.includes('artifact') ||
+      evType.includes('sandbox')
+    ) {
+      return 'tool'
+    }
+    return 'thinking'
+  }
+  if (auditVerification.value?.valid) return 'verified'
+  return 'idle'
+})
+
+const agentOrbLabel = computed<string>(() => {
+  const labels: Record<AgentOrbState, string> = {
+    idle: '就绪 · Idle',
+    thinking: '深度推理中 · Thinking',
+    tool: '受控工具执行 · Tooling',
+    approval: '待人工审批 · Approval',
+    verified: '审计哈希链已验签 · Verified',
+  }
+  return labels[agentOrbState.value]
+})
+
 const pluginAdminTabs = computed<PluginAdminTab[]>(() => uiManifest.value?.admin_tabs || [])
 
 const visibleAdminTabs = computed<{ id: AdminTab; label: string }[]>(() => {
   if (pluginAdminTabs.value.length > 0) {
-    return [...adminTabs, { id: 'plugins', label: `🔌 扩展插件 (${pluginAdminTabs.value.length})` }]
+    return [...adminTabs, { id: 'plugins', label: `扩展插件 (${pluginAdminTabs.value.length})` }]
   }
   return adminTabs
 })
@@ -188,6 +412,383 @@ const departmentUsageEntries = computed(() => {
     tokens: stats.tokens,
     cost_usd: stats.cost_usd,
   }))
+})
+
+const allCmdkItems = computed<CmdkItem[]>(() => {
+  const items: CmdkItem[] = [
+    {
+      id: 'act-new-chat',
+      group: '快捷操作',
+      title: '新建对话会话',
+      subtitle: '创建干净会话并切换至对话工作台',
+      keywords: 'new chat session 新对话 新建',
+      action: () => {
+        appView.value = 'chat'
+        handleCreateNewSession()
+      },
+    },
+    {
+      id: 'act-view-chat',
+      group: '快捷操作',
+      title: '切换至对话工作台',
+      subtitle: '多轮推理、子代理协同、Event Waterfall 与审批收件箱',
+      keywords: 'chat workbench 对话 工作台',
+      active: appView.value === 'chat',
+      action: () => {
+        void switchAppView('chat')
+      },
+    },
+    {
+      id: 'act-view-admin',
+      group: '快捷操作',
+      title: '切换至企业管理台',
+      subtitle: 'FinOps 成本归因、知识库、Skill 治理、安全策略与定时任务',
+      keywords: 'admin console 管理台 finops 治理',
+      active: appView.value === 'admin',
+      action: () => {
+        void switchAppView('admin')
+      },
+    },
+    {
+      id: 'act-audit',
+      group: '快捷操作',
+      title: '执行 SHA-256 审计链验签',
+      subtitle: `校验当前会话 (${sessionId.value}) 事件防篡改哈希链`,
+      keywords: 'audit verify sha256 审计 验签',
+      action: () => {
+        void verifyAuditChain()
+      },
+    },
+    {
+      id: 'act-reconnect',
+      group: '快捷操作',
+      title: '断线重连 SSE 事件流',
+      subtitle: `从 seq #${lastSeq.value} 续传当前会话增量事件`,
+      keywords: 'reconnect sse stream 断线重连 续传',
+      action: () => {
+        appView.value = 'chat'
+        void reconnectStream()
+      },
+    },
+    {
+      id: 'act-fork',
+      group: '快捷操作',
+      title: 'Fork 分叉当前会话',
+      subtitle: '基于当前状态派生独立实验分支会话',
+      keywords: 'fork branch 分叉 分支',
+      action: () => {
+        appView.value = 'chat'
+        void forkSession()
+      },
+    },
+    {
+      id: 'act-upload',
+      group: '快捷操作',
+      title: '上传企业知识文档',
+      subtitle: '支持 MD / TXT / CSV / JSON / DOCX / XLSX / PDF 自动解析入库',
+      keywords: 'upload knowledge rag doc 上传 文档 知识库',
+      action: () => {
+        appView.value = 'chat'
+        void nextTick(() => triggerChatFileUpload())
+      },
+    },
+    {
+      id: 'act-auth',
+      group: '快捷操作',
+      title: '身份认证与多角色切号',
+      subtitle: `当前账号：${currentUser.value?.user_id || '未认证'} · 支持演示账号一键切换`,
+      keywords: 'auth login switch user jwt api key 登录 切号 账号',
+      action: () => {
+        openAuthModal()
+      },
+    },
+    {
+      id: 'theme-light',
+      group: '明暗主题',
+      title: '浅色模式 (Light)',
+      subtitle: '高透明瓷白与柔和日光阅读质感',
+      keywords: 'theme light 浅色 明亮 日间',
+      active: themePref.value === 'light',
+      action: () => setThemePref('light'),
+    },
+    {
+      id: 'theme-dark',
+      group: '明暗主题',
+      title: '深色模式 (Dark)',
+      subtitle: '低眩光沉浸式暗夜终端质感',
+      keywords: 'theme dark 深色 暗黑 夜间',
+      active: themePref.value === 'dark',
+      action: () => setThemePref('dark'),
+    },
+    {
+      id: 'theme-system',
+      group: '明暗主题',
+      title: '跟随系统外观 (Auto)',
+      subtitle: `自动同步操作系统偏好（当前解析：${resolvedTheme.value}）`,
+      keywords: 'theme system auto 自动 跟随系统',
+      active: themePref.value === 'system',
+      action: () => setThemePref('system'),
+    },
+  ]
+
+  for (const preset of STYLE_PRESETS) {
+    items.push({
+      id: `style-${preset.id}`,
+      group: '五款高定皮肤',
+      title: `皮肤：${preset.name}`,
+      subtitle: preset.tagline,
+      keywords: `style skin 皮肤 ${preset.id} ${preset.name} ${preset.tagline}`,
+      swatches: preset.swatches,
+      active: stylePreset.value === preset.id,
+      action: () => setStylePreset(preset.id),
+    })
+  }
+
+  for (const card of PRESET_CARDS) {
+    items.push({
+      id: `preset-${card.id}`,
+      group: '业务场景',
+      title: card.title,
+      subtitle: card.prompt,
+      keywords: `preset scenario 场景 ${card.tag} ${card.title} ${card.prompt}`,
+      action: () => {
+        appView.value = 'chat'
+        submit(card.prompt)
+      },
+    })
+  }
+
+  for (const tab of visibleAdminTabs.value) {
+    items.push({
+      id: `admin-${tab.id}`,
+      group: '企业管理台',
+      title: `打开管理台：${tab.label}`,
+      subtitle: `跳转至企业控制面「${tab.label}」面板`,
+      keywords: `admin tab 管理台 ${tab.id} ${tab.label}`,
+      active: appView.value === 'admin' && adminTab.value === tab.id,
+      action: () => {
+        appView.value = 'admin'
+        void switchAdminTab(tab.id)
+      },
+    })
+  }
+
+  for (const s of sessions.value.slice(0, 8)) {
+    items.push({
+      id: `session-${s.session_id}`,
+      group: '近期会话',
+      title: s.title || s.session_id,
+      subtitle: `${s.session_id} · 分支 ${s.active_branch} · ${s.event_count} 条事件`,
+      keywords: `session 会话 ${s.session_id} ${s.title || ''} ${s.active_branch}`,
+      active: appView.value === 'chat' && s.session_id === sessionId.value,
+      action: () => {
+        appView.value = 'chat'
+        void selectSession(s.session_id)
+      },
+    })
+  }
+
+  return items
+})
+
+const filteredCmdkItems = computed<CmdkItem[]>(() => {
+  const q = cmdkQuery.value.trim().toLowerCase()
+  if (!q) return allCmdkItems.value
+  return allCmdkItems.value.filter(
+    (item) =>
+      item.title.toLowerCase().includes(q) ||
+      item.subtitle.toLowerCase().includes(q) ||
+      item.group.toLowerCase().includes(q) ||
+      item.keywords.toLowerCase().includes(q)
+  )
+})
+
+function syncDomThemeAndStyle() {
+  if (typeof document === 'undefined') return
+  const resolved = resolveThemeFromPref(themePref.value)
+  resolvedTheme.value = resolved
+  const root = document.documentElement
+  root.dataset.themePref = themePref.value
+  root.dataset.theme = resolved
+  root.dataset.style = stylePreset.value
+  root.style.colorScheme = resolved
+
+  const meta = document.getElementById('meta-theme-color')
+  if (meta) {
+    meta.setAttribute('content', META_THEME_COLORS[resolved][stylePreset.value])
+  }
+}
+
+function setThemePref(pref: ThemePref, event?: MouseEvent) {
+  // Update reactive state synchronously before async ViewTransition so rapid clicks never race
+  themePref.value = pref
+  try {
+    window.localStorage.setItem('pyharness_theme', pref)
+  } catch {
+    // Ignore storage access errors
+  }
+
+  const update = () => {
+    syncDomThemeAndStyle()
+  }
+
+  if (typeof document === 'undefined') {
+    update()
+    return
+  }
+
+  const vtDoc = document as ViewTransitionDoc
+  const reducedMotion =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+
+  if (
+    vtDoc.startViewTransition &&
+    !reducedMotion &&
+    event?.isTrusted &&
+    document.visibilityState === 'visible'
+  ) {
+    const x = event.clientX || window.innerWidth - 140
+    const y = event.clientY || 28
+    const endRadius = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y)
+    )
+    document.documentElement.style.setProperty('--vt-x', `${Math.round(x)}px`)
+    document.documentElement.style.setProperty('--vt-y', `${Math.round(y)}px`)
+    document.documentElement.style.setProperty('--vt-r', `${Math.ceil(endRadius)}px`)
+    let committed = false
+    const commitOnce = () => {
+      if (committed) return
+      committed = true
+      update()
+    }
+    const timer = window.setTimeout(commitOnce, 120)
+    try {
+      vtDoc.startViewTransition(() => {
+        window.clearTimeout(timer)
+        commitOnce()
+      })
+    } catch {
+      window.clearTimeout(timer)
+      commitOnce()
+    }
+  } else {
+    update()
+  }
+}
+
+function setStylePreset(style: StylePreset) {
+  stylePreset.value = style
+  showStyleMenu.value = false
+  try {
+    window.localStorage.setItem('pyharness_style', style)
+  } catch {
+    // Ignore storage access errors
+  }
+  syncDomThemeAndStyle()
+}
+
+function openCmdk() {
+  showStyleMenu.value = false
+  showCmdk.value = true
+  cmdkQuery.value = ''
+  cmdkIndex.value = 0
+  void nextTick(() => {
+    cmdkInputRef.value?.focus()
+  })
+}
+
+function closeCmdk() {
+  showCmdk.value = false
+}
+
+function runCmdkItem(item: CmdkItem | undefined) {
+  if (!item) return
+  showCmdk.value = false
+  item.action()
+}
+
+function scrollActiveCmdkIntoView() {
+  void nextTick(() => {
+    const el = document.getElementById(`cmdk-opt-${cmdkIndex.value}`)
+    el?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+function handleSpotlightMove(event: MouseEvent) {
+  const target = event.currentTarget as HTMLElement | null
+  if (!target) return
+  const rect = target.getBoundingClientRect()
+  target.style.setProperty('--mx', `${Math.round(event.clientX - rect.left)}px`)
+  target.style.setProperty('--my', `${Math.round(event.clientY - rect.top)}px`)
+}
+
+let colorSchemeMql: MediaQueryList | null = null
+
+function handleSystemColorSchemeChange() {
+  if (themePref.value === 'system') {
+    syncDomThemeAndStyle()
+  }
+}
+
+function handleDocumentClick(event: MouseEvent) {
+  if (!showStyleMenu.value) return
+  const target = event.target as Node | null
+  if (styleMenuRef.value && target && !styleMenuRef.value.contains(target)) {
+    showStyleMenu.value = false
+  }
+}
+
+function handleGlobalKeydown(event: KeyboardEvent) {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+    event.preventDefault()
+    if (showCmdk.value) {
+      closeCmdk()
+    } else {
+      openCmdk()
+    }
+    return
+  }
+
+  if (showCmdk.value) {
+    const count = filteredCmdkItems.value.length
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closeCmdk()
+    } else if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      if (count > 0) {
+        cmdkIndex.value = (cmdkIndex.value + 1) % count
+        scrollActiveCmdkIntoView()
+      }
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (count > 0) {
+        cmdkIndex.value = (cmdkIndex.value - 1 + count) % count
+        scrollActiveCmdkIntoView()
+      }
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      runCmdkItem(filteredCmdkItems.value[cmdkIndex.value])
+    }
+    return
+  }
+
+  if (event.key === 'Escape') {
+    if (showStyleMenu.value) showStyleMenu.value = false
+    if (showAuthModal.value) showAuthModal.value = false
+  }
+}
+
+watch(cmdkQuery, () => {
+  cmdkIndex.value = 0
+})
+
+watch(filteredCmdkItems, (list) => {
+  if (cmdkIndex.value >= list.length) {
+    cmdkIndex.value = Math.max(0, list.length - 1)
+  }
 })
 
 watch(
@@ -218,7 +819,18 @@ watch(
 )
 
 onMounted(async () => {
+  syncDomThemeAndStyle()
+  colorSchemeMql = window.matchMedia?.('(prefers-color-scheme: dark)') ?? null
+  colorSchemeMql?.addEventListener('change', handleSystemColorSchemeChange)
+  window.addEventListener('keydown', handleGlobalKeydown)
+  document.addEventListener('click', handleDocumentClick)
   await Promise.all([fetchAuthMe(), fetchDemoAccounts(), fetchSessions(), fetchUiManifest()])
+})
+
+onUnmounted(() => {
+  colorSchemeMql?.removeEventListener('change', handleSystemColorSchemeChange)
+  window.removeEventListener('keydown', handleGlobalKeydown)
+  document.removeEventListener('click', handleDocumentClick)
 })
 
 function escapeHtml(raw: string): string {
@@ -515,7 +1127,10 @@ async function handleCreatePluginItem() {
     } else if (t === 'array' || t === 'list' || t === 'tags' || t === 'csv' || t === 'multiselect') {
       const s = String(raw ?? '').trim()
       payload[field.name] = s
-        ? s.split(',').map((item) => item.trim()).filter(Boolean)
+        ? s
+            .split(',')
+            .map((item) => item.trim())
+            .filter(Boolean)
         : []
     } else {
       const s = String(raw ?? '').trim()
@@ -887,31 +1502,53 @@ async function handleInboxAction(approvalId: string, approved: boolean) {
 }
 
 function eventAccent(eventType: string): string {
-  if (eventType.includes('approval')) return '#f59e0b'
-  if (eventType.includes('question')) return '#06b6d4'
-  if (eventType.includes('plugin')) return '#06b6d4'
-  if (eventType.includes('steered') || eventType.includes('followup')) return '#f97316'
-  if (eventType.includes('artifact')) return '#22c55e'
-  if (eventType.includes('branch') || eventType.includes('compaction')) return '#8b5cf6'
+  if (eventType.includes('approval')) return 'var(--amber)'
+  if (eventType.includes('question')) return 'var(--cyan)'
+  if (eventType.includes('plugin')) return 'var(--cyan)'
+  if (eventType.includes('steered') || eventType.includes('followup')) return 'var(--orange)'
+  if (eventType.includes('artifact')) return 'var(--emerald)'
+  if (eventType.includes('branch') || eventType.includes('compaction')) return 'var(--violet)'
   if (eventType.includes('security') || eventType.includes('policy') || eventType === 'error')
-    return '#ef4444'
-  if (eventType.includes('subagent')) return '#a855f7'
-  if (eventType === 'turn_complete') return '#10b981'
-  return '#38bdf8'
+    return 'var(--rose)'
+  if (eventType.includes('subagent')) return 'var(--violet)'
+  if (eventType === 'turn_complete') return 'var(--emerald)'
+  return 'var(--accent-primary)'
 }
 </script>
 
 <template>
   <div class="workbench-shell">
-    <!-- 顶部企业双工作台导航栏 -->
+    <!-- ===================================================================== -->
+    <!-- 顶部全局导航栏 (Global Topbar: Brand + Mode + ⌘K + Theme + 5-Skin + User) -->
+    <!-- ===================================================================== -->
     <header class="topbar">
       <div class="brand-group">
         <div class="brand-heading">
+          <div class="brand-logo" aria-hidden="true">
+            <svg
+              class="ui-icon ui-icon--lg"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2" />
+              <polyline points="3.3 7.2 12 12.2 20.7 7.2" />
+              <line x1="12" y1="22" x2="12" y2="12.2" />
+            </svg>
+          </div>
+          <span
+            class="agent-orb agent-orb--sm"
+            :data-state="agentOrbState"
+            :title="agentOrbLabel"
+          ></span>
           <h1 class="brand-title">PyHarness</h1>
-          <span class="version-pill">{{ displayVersion }} Enterprise</span>
+          <span class="version-pill">{{ displayVersion }}</span>
         </div>
 
-        <!-- 双工作台切换器 -->
+        <!-- 弹性模式切换器 -->
         <nav class="mode-switcher" aria-label="Workbench Mode">
           <button
             type="button"
@@ -919,7 +1556,18 @@ function eventAccent(eventType: string): string {
             :class="{ active: appView === 'chat' }"
             @click="switchAppView('chat')"
           >
-            💬 对话工作台
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+            <span>对话工作台</span>
           </button>
           <button
             type="button"
@@ -927,90 +1575,195 @@ function eventAccent(eventType: string): string {
             :class="{ active: appView === 'admin' }"
             @click="switchAppView('admin')"
           >
-            🛠️ 企业管理台
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="14" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+            </svg>
+            <span>企业管理台</span>
+            <span v-if="totalPendingApprovals > 0" class="mode-badge">
+              {{ totalPendingApprovals }}
+            </span>
           </button>
         </nav>
-
-        <!-- 对话会话与分支控件（对话视图显示） -->
-        <template v-if="appView === 'chat'">
-          <span class="session-pill" title="Current active session & latest SSE sequence">
-            Session: <code>{{ sessionId }}</code>
-            <span class="seq-badge">seq #{{ lastSeq }}</span>
-          </span>
-
-          <div class="branch-switcher">
-            <span class="branch-label" title="当前会话分支">🌿</span>
-            <select
-              class="branch-select"
-              :value="activeBranch"
-              :disabled="isRunning"
-              title="切换会话分支"
-              @change="handleBranchChange"
-            >
-              <option v-for="b in branches" :key="b.branch_name" :value="b.branch_name">
-                {{ b.branch_name }} ({{ b.event_count }})
-              </option>
-            </select>
-            <button
-              type="button"
-              class="btn btn-slate btn-sm"
-              :disabled="isRunning"
-              title="创建新会话分支"
-              @click="showBranchInput = !showBranchInput"
-            >
-              + 分支
-            </button>
-            <template v-if="showBranchInput">
-              <input
-                v-model="newBranchInput"
-                class="branch-input"
-                placeholder="分支名称..."
-                @keyup.enter="handleCreateBranch()"
-              />
-              <button
-                type="button"
-                class="btn btn-indigo btn-sm"
-                :disabled="isRunning || !newBranchInput.trim()"
-                @click="handleCreateBranch()"
-              >
-                创建
-              </button>
-            </template>
-            <button
-              type="button"
-              class="btn btn-slate btn-sm"
-              :disabled="isRunning"
-              title="刷新分支树"
-              @click="fetchSessionTree()"
-            >
-              ↻ 树
-            </button>
-          </div>
-        </template>
       </div>
 
       <div class="controls-group">
-        <template v-if="appView === 'chat'">
+        <!-- ⌘K 全局命令面板入口 -->
+        <button
+          type="button"
+          class="cmdk-trigger"
+          title="打开全局命令面板 (Ctrl+K / ⌘K)"
+          @click="openCmdk()"
+        >
+          <svg
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <span class="cmdk-trigger-label">搜索或跳转</span>
+          <kbd class="kbd-chip">⌘K</kbd>
+        </button>
+
+        <!-- 3态明暗主题切换器 (Light / Dark / Auto) -->
+        <div class="theme-segmented" role="group" aria-label="明暗主题切换">
           <button
             type="button"
-            class="btn btn-slate"
-            :disabled="isRunning"
-            @click="forkSession()"
+            class="theme-seg-btn"
+            :class="{ active: themePref === 'light' }"
+            title="浅色模式 (Light)"
+            @click="setThemePref('light', $event)"
           >
-            Fork 分叉
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2" />
+              <path d="M12 20v2" />
+              <path d="m4.93 4.93 1.41 1.41" />
+              <path d="m17.66 17.66 1.41 1.41" />
+              <path d="M2 12h2" />
+              <path d="M20 12h2" />
+              <path d="m6.34 17.66-1.41 1.41" />
+              <path d="m19.07 4.93-1.41 1.41" />
+            </svg>
           </button>
           <button
             type="button"
-            class="btn btn-slate"
-            :disabled="isRunning"
-            @click="reconnectStream()"
+            class="theme-seg-btn"
+            :class="{ active: themePref === 'dark' }"
+            title="深色模式 (Dark)"
+            @click="setThemePref('dark', $event)"
           >
-            断线重连
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
           </button>
-          <button type="button" class="btn btn-indigo" @click="verifyAuditChain()">
-            审计验签
+          <button
+            type="button"
+            class="theme-seg-btn"
+            :class="{ active: themePref === 'system' }"
+            title="跟随系统 (Auto)"
+            @click="setThemePref('system', $event)"
+          >
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <rect x="2" y="3" width="20" height="14" rx="2" />
+              <line x1="8" y1="21" x2="16" y2="21" />
+              <line x1="12" y1="17" x2="12" y2="21" />
+            </svg>
           </button>
-        </template>
+        </div>
+
+        <!-- 5-Skin StyleKit 下拉选择器 -->
+        <div ref="styleMenuRef" class="stylekit-wrap">
+          <button
+            type="button"
+            class="stylekit-trigger"
+            :aria-expanded="showStyleMenu"
+            title="切换五款高定皮肤风格"
+            @click.stop="showStyleMenu = !showStyleMenu"
+          >
+            <span class="swatch-trio" aria-hidden="true">
+              <span
+                v-for="(hex, sIdx) in currentStyleOption.swatches"
+                :key="sIdx"
+                class="swatch-dot"
+                :style="{ backgroundColor: hex }"
+              ></span>
+            </span>
+            <span class="stylekit-name">{{ currentStyleOption.name }}</span>
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+
+          <div v-if="showStyleMenu" class="stylekit-menu" role="menu">
+            <div class="stylekit-menu-head">
+              <span>StyleKit 视觉风格</span>
+              <span class="stylekit-menu-mode">{{ resolvedTheme === 'dark' ? '暗色' : '浅色' }}</span>
+            </div>
+            <button
+              v-for="skin in STYLE_PRESETS"
+              :key="skin.id"
+              type="button"
+              class="stylekit-option"
+              :class="{ active: stylePreset === skin.id }"
+              role="menuitem"
+              @click="setStylePreset(skin.id)"
+            >
+              <span class="swatch-trio swatch-trio--lg" aria-hidden="true">
+                <span
+                  v-for="(hex, hIdx) in skin.swatches"
+                  :key="hIdx"
+                  class="swatch-dot"
+                  :style="{ backgroundColor: hex }"
+                ></span>
+              </span>
+              <span class="stylekit-option-text">
+                <strong>{{ skin.name }}</strong>
+                <span>{{ skin.tagline }}</span>
+              </span>
+              <svg
+                v-if="stylePreset === skin.id"
+                class="ui-icon ui-icon--sm stylekit-check"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.1"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+            </button>
+          </div>
+        </div>
 
         <!-- 用户身份徽章 & 登录/切号入口 -->
         <button
@@ -1019,7 +1772,20 @@ function eventAccent(eventType: string): string {
           title="点击登录、切换演示账号或设置 Bearer JWT / API-Key"
           @click="openAuthModal()"
         >
-          <span class="user-avatar">👤</span>
+          <span class="user-avatar" aria-hidden="true">
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+          </span>
           <span class="user-info">
             <strong>{{ currentUser?.user_id || '未认证' }}</strong>
             <span class="user-meta">
@@ -1031,14 +1797,190 @@ function eventAccent(eventType: string): string {
       </div>
     </header>
 
+    <!-- 对话会话与分支工具条（对话视图显示，保持顶部栏极简清爽） -->
+    <div v-if="appView === 'chat'" class="chat-subbar">
+      <div class="subbar-left">
+        <span class="session-pill" title="Current active session & latest SSE sequence">
+          <span class="orb-status-text">{{ agentOrbLabel }}</span>
+          <span class="pill-divider"></span>
+          <code>{{ sessionId }}</code>
+          <span class="seq-badge">seq #{{ lastSeq }}</span>
+        </span>
+
+        <div class="branch-switcher">
+          <svg
+            class="ui-icon ui-icon--sm branch-icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <line x1="6" y1="3" x2="6" y2="15" />
+            <circle cx="18" cy="6" r="3" />
+            <circle cx="6" cy="18" r="3" />
+            <path d="M18 9a9 9 0 0 1-9 9" />
+          </svg>
+          <select
+            class="branch-select"
+            :value="activeBranch"
+            :disabled="isRunning"
+            title="切换会话分支"
+            @change="handleBranchChange"
+          >
+            <option v-for="b in branches" :key="b.branch_name" :value="b.branch_name">
+              {{ b.branch_name }} ({{ b.event_count }})
+            </option>
+          </select>
+          <button
+            type="button"
+            class="btn btn-slate btn-sm"
+            :disabled="isRunning"
+            title="创建新会话分支"
+            @click="showBranchInput = !showBranchInput"
+          >
+            + 分支
+          </button>
+          <template v-if="showBranchInput">
+            <input
+              v-model="newBranchInput"
+              class="branch-input"
+              placeholder="分支名称..."
+              @keyup.enter="handleCreateBranch()"
+            />
+            <button
+              type="button"
+              class="btn btn-indigo btn-sm"
+              :disabled="isRunning || !newBranchInput.trim()"
+              @click="handleCreateBranch()"
+            >
+              创建
+            </button>
+          </template>
+          <button
+            type="button"
+            class="btn btn-slate btn-sm"
+            :disabled="isRunning"
+            title="刷新分支树"
+            @click="fetchSessionTree()"
+          >
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+              <polyline points="21 3 21 9 15 9" />
+            </svg>
+            <span>树</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="subbar-right">
+        <button
+          type="button"
+          class="btn btn-slate btn-sm"
+          :disabled="isRunning"
+          @click="forkSession()"
+        >
+          <svg
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="12" cy="18" r="3" />
+            <circle cx="6" cy="6" r="3" />
+            <circle cx="18" cy="6" r="3" />
+            <path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" />
+            <path d="M12 12v3" />
+          </svg>
+          <span>Fork 分叉</span>
+        </button>
+        <button
+          type="button"
+          class="btn btn-slate btn-sm"
+          :disabled="isRunning"
+          @click="reconnectStream()"
+        >
+          <svg
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M5 12.55a11 11 0 0 1 14.08 0" />
+            <path d="M1.42 9a16 16 0 0 1 21.16 0" />
+            <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
+            <line x1="12" y1="20" x2="12.01" y2="20" />
+          </svg>
+          <span>断线重连</span>
+        </button>
+        <button type="button" class="btn btn-indigo btn-sm" @click="verifyAuditChain()">
+          <svg
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <polyline points="9 12 11 14 15 10" />
+          </svg>
+          <span>审计验签</span>
+        </button>
+      </div>
+    </div>
+
     <!-- SHA-256 审计链验签结果栏 -->
     <div
       v-if="auditVerification"
       class="audit-banner"
       :class="auditVerification.valid ? 'audit-valid' : 'audit-invalid'"
     >
+      <svg
+        v-if="auditVerification.valid"
+        class="ui-icon"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+        <polyline points="22 4 12 14.01 9 11.01" />
+      </svg>
+      <svg
+        v-else
+        class="ui-icon"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <circle cx="12" cy="12" r="10" />
+        <line x1="15" y1="9" x2="9" y2="15" />
+        <line x1="9" y1="9" x2="15" y2="15" />
+      </svg>
       <strong>
-        {{ auditVerification.valid ? '✓ SHA-256 审计哈希链验签通过' : '✗ SHA-256 审计哈希链验签失败' }}
+        {{ auditVerification.valid ? 'SHA-256 审计哈希链验签通过' : 'SHA-256 审计哈希链验签失败' }}
       </strong>
       <span>（已校验 {{ auditVerification.event_count }} 条事件）— {{ auditVerification.detail }}</span>
     </div>
@@ -1057,11 +1999,34 @@ function eventAccent(eventType: string): string {
           <strong v-if="!sessionSidebarCollapsed" class="sessions-title">会话列表</strong>
           <button
             type="button"
-            class="btn btn-slate btn-sm"
+            class="btn btn-slate btn-icon"
             :title="sessionSidebarCollapsed ? '展开会话侧栏' : '折叠会话侧栏'"
             @click="sessionSidebarCollapsed = !sessionSidebarCollapsed"
           >
-            {{ sessionSidebarCollapsed ? '▶' : '◀' }}
+            <svg
+              v-if="sessionSidebarCollapsed"
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="9 18 15 12 9 6" />
+            </svg>
+            <svg
+              v-else
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
           </button>
         </div>
 
@@ -1072,7 +2037,19 @@ function eventAccent(eventType: string): string {
             :disabled="isRunning"
             @click="handleCreateNewSession()"
           >
-            + 新对话
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <line x1="12" y1="5" x2="12" y2="19" />
+              <line x1="5" y1="12" x2="19" y2="12" />
+            </svg>
+            <span>新对话</span>
           </button>
 
           <div class="session-search-row">
@@ -1133,7 +2110,17 @@ function eventAccent(eventType: string): string {
                       title="重命名会话"
                       @click="startRenameSession(s.session_id, s.title)"
                     >
-                      ✏️
+                      <svg
+                        class="ui-icon ui-icon--sm"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.85"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                      </svg>
                     </button>
                     <button
                       type="button"
@@ -1142,12 +2129,40 @@ function eventAccent(eventType: string): string {
                       title="删除会话"
                       @click="handleDeleteSession(s.session_id)"
                     >
-                      🗑️
+                      <svg
+                        class="ui-icon ui-icon--sm"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.85"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <polyline points="3 6 5 6 21 6" />
+                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+                        <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                      </svg>
                     </button>
                   </div>
                 </div>
                 <div class="session-item-meta">
-                  <span class="session-branch-tag">🌿 {{ s.active_branch }}</span>
+                  <span class="session-branch-tag">
+                    <svg
+                      class="ui-icon ui-icon--sm"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.85"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <line x1="6" y1="3" x2="6" y2="15" />
+                      <circle cx="18" cy="6" r="3" />
+                      <circle cx="6" cy="18" r="3" />
+                      <path d="M18 9a9 9 0 0 1-9 9" />
+                    </svg>
+                    {{ s.active_branch }}
+                  </span>
                   <span>{{ s.event_count }} ev</span>
                   <span>{{ formatTimestamp(s.updated_at_ms) }}</span>
                 </div>
@@ -1159,7 +2174,8 @@ function eventAccent(eventType: string): string {
 
       <!-- 中央：多轮对话、策略告警、子代理、产物与审批主面板 -->
       <section class="panel main-panel">
-        <div class="presets-bar">
+        <!-- 对话开始后保留精简快捷场景胶囊栏 -->
+        <div v-if="chatMessages.length || answerText" class="presets-bar">
           <button
             v-for="p in presets"
             :key="p"
@@ -1197,7 +2213,20 @@ function eventAccent(eventType: string): string {
             :title="art.preview || art.artifact_id"
             @click="inspectArtifact(art.artifact_id)"
           >
-            📦 {{ art.tool_name }} ({{ art.char_count }} chars)
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+              <path d="m3.3 7 8.7 5 8.7-5" />
+              <path d="M12 22V12" />
+            </svg>
+            <span>{{ art.tool_name }} ({{ art.char_count }} chars)</span>
           </button>
         </div>
 
@@ -1205,7 +2234,22 @@ function eventAccent(eventType: string): string {
         <div v-if="selectedArtifact" class="artifact-inspector">
           <div class="artifact-inspector-head">
             <div class="artifact-meta">
-              <strong>📦 {{ selectedArtifact.tool_name }}</strong>
+              <strong class="inline-label">
+                <svg
+                  class="ui-icon ui-icon--sm"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.85"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" />
+                  <path d="m3.3 7 8.7 5 8.7-5" />
+                  <path d="M12 22V12" />
+                </svg>
+                {{ selectedArtifact.tool_name }}
+              </strong>
               <code class="artifact-id">{{ selectedArtifact.artifact_id }}</code>
               <span class="artifact-chars">
                 {{ selectedArtifact.total_chars }} chars
@@ -1224,7 +2268,22 @@ function eventAccent(eventType: string): string {
         <!-- Policy / Security Alert 横幅 -->
         <div v-if="policyAlerts.length" class="alerts-stack">
           <div v-for="(alert, idx) in policyAlerts" :key="idx" class="alert-banner">
-            <span>🛡️ {{ alert }}</span>
+            <span class="inline-label">
+              <svg
+                class="ui-icon ui-icon--sm"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.85"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                <line x1="12" y1="8" x2="12" y2="12" />
+                <line x1="12" y1="16" x2="12.01" y2="16" />
+              </svg>
+              {{ alert }}
+            </span>
           </div>
         </div>
 
@@ -1237,7 +2296,25 @@ function eventAccent(eventType: string): string {
             :class="sub.status === 'running' ? 'sub-running' : 'sub-done'"
           >
             <div class="subagent-head">
-              <strong>🤖 Subagent: {{ sub.profile || 'worker' }}</strong>
+              <strong class="inline-label">
+                <svg
+                  class="ui-icon ui-icon--sm"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.85"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <rect x="4" y="4" width="16" height="16" rx="2" />
+                  <rect x="9" y="9" width="6" height="6" />
+                  <line x1="9" y1="1" x2="9" y2="4" />
+                  <line x1="15" y1="1" x2="15" y2="4" />
+                  <line x1="9" y1="20" x2="9" y2="23" />
+                  <line x1="15" y1="20" x2="15" y2="23" />
+                </svg>
+                Subagent: {{ sub.profile || 'worker' }}
+              </strong>
               <span class="sub-tag">{{ sub.mode || 'one_shot' }}</span>
               <span class="sub-tag">depth {{ sub.depth ?? 1 }}</span>
               <span class="sub-status">{{ sub.status || 'completed' }}</span>
@@ -1265,8 +2342,21 @@ function eventAccent(eventType: string): string {
 
         <!-- Human-in-the-Loop 高危操作内联审批卡片 -->
         <div v-if="pendingApproval" class="approval-card">
-          <div class="approval-title">
-            ⚠️ 高危操作待人工审批：{{ pendingApproval.tool_name }}
+          <div class="approval-title inline-label">
+            <svg
+              class="ui-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            高危操作待人工审批：{{ pendingApproval.tool_name }}
           </div>
           <div class="approval-reason">{{ pendingApproval.reason }}</div>
           <pre class="code-block">{{ JSON.stringify(pendingApproval.arguments, null, 2) }}</pre>
@@ -1290,8 +2380,21 @@ function eventAccent(eventType: string): string {
 
         <!-- Interactive Clarification 交互式澄清卡片 -->
         <div v-if="pendingQuestion" class="question-card">
-          <div class="question-title">
-            ❓ Agent 请求业务澄清：{{ pendingQuestion.question }}
+          <div class="question-title inline-label">
+            <svg
+              class="ui-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <circle cx="12" cy="12" r="10" />
+              <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            Agent 请求业务澄清：{{ pendingQuestion.question }}
           </div>
           <div v-if="pendingQuestion.options.length" class="question-options">
             <button
@@ -1331,7 +2434,7 @@ function eventAccent(eventType: string): string {
           </div>
         </div>
 
-        <!-- 多轮对话主区域（XSS 安全 Markdown 渲染） -->
+        <!-- 多轮对话主区域 / 非对称 Bento 欢迎工作室 -->
         <main class="answer-box chat-feed">
           <template v-if="chatMessages.length">
             <div
@@ -1359,80 +2462,238 @@ function eventAccent(eventType: string): string {
               </div>
             </div>
           </template>
-          <div
-            v-else-if="answerText"
-            class="chat-bubble bubble-assistant"
-          >
+          <div v-else-if="answerText" class="chat-bubble bubble-assistant">
             <div class="bubble-role">PyHarness Agent</div>
             <div class="bubble-body" v-html="renderSimpleMarkdown(answerText)"></div>
           </div>
-          <div v-else class="chat-welcome">
-            <div class="welcome-title">欢迎使用 PyHarness 企业级 Agent 双工作台</div>
-            <p class="welcome-desc">
-              请输入业务问题、点击上方快捷场景，或通过左下角「📎 上传文档」将企业 MD/TXT/CSV/DOCX/XLSX/PDF
-              导入 Hybrid RAG 知识库，体验多轮对话、SQL/Python 沙箱、子代理委派、四眼审批与 SHA-256 审计验签。
-            </p>
+
+          <!-- 非对称 Bento Welcome Studio -->
+          <div v-else class="bento-studio">
+            <div class="studio-hero">
+              <div class="studio-orb-wrap">
+                <span
+                  class="agent-orb agent-orb--lg"
+                  :data-state="agentOrbState"
+                  :title="agentOrbLabel"
+                ></span>
+              </div>
+              <div class="studio-hero-copy">
+                <div class="studio-eyebrow">
+                  <span class="eyebrow-dot"></span>
+                  <span>PyHarness {{ displayVersion }} · {{ agentOrbLabel }}</span>
+                </div>
+                <h2 class="studio-title">企业级 Agent 双工作台指挥室</h2>
+                <p class="studio-desc">
+                  集 Hybrid RAG 知识检索、SQL/Python 沙箱、多子代理协同、四眼人工审批与 SHA-256
+                  防篡改审计于一体。选择下方场景即刻启动，或按 <kbd class="kbd-chip">⌘K</kbd> 全局跳转。
+                </p>
+                <div class="studio-hero-actions">
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    :disabled="uploadBusy"
+                    @click="triggerChatFileUpload()"
+                  >
+                    <svg
+                      class="ui-icon ui-icon--sm"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.85"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="17 8 12 3 7 8" />
+                      <line x1="12" y1="3" x2="12" y2="15" />
+                    </svg>
+                    <span>上传文档入库</span>
+                  </button>
+                  <button type="button" class="btn btn-slate" @click="openCmdk()">
+                    <svg
+                      class="ui-icon ui-icon--sm"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.85"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <circle cx="11" cy="11" r="8" />
+                      <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                    </svg>
+                    <span>打开命令面板</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="bento-grid">
+              <button
+                v-for="card in PRESET_CARDS"
+                :key="card.id"
+                type="button"
+                class="spotlight-card bento-preset-card"
+                :class="[`bento-tint-${card.tint}`, card.spanClass]"
+                :disabled="isRunning"
+                @mousemove="handleSpotlightMove"
+                @click="submit(card.prompt)"
+              >
+                <div class="bento-card-top">
+                  <span class="bento-tag" :class="`bento-tag-${card.tint}`">{{ card.tag }}</span>
+                  <svg
+                    class="ui-icon ui-icon--sm bento-arrow"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.85"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <line x1="7" y1="17" x2="17" y2="7" />
+                    <polyline points="7 7 17 7 17 17" />
+                  </svg>
+                </div>
+                <strong class="bento-card-title">{{ card.title }}</strong>
+                <p class="bento-card-desc">{{ card.desc }}</p>
+                <span class="bento-card-prompt">{{ card.prompt }}</span>
+              </button>
+            </div>
           </div>
         </main>
 
         <!-- 文档上传成功提示条 -->
         <div v-if="uploadNotice" class="success-banner">
-          <span>📎 {{ uploadNotice }}</span>
+          <span class="inline-label">
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+            {{ uploadNotice }}
+          </span>
           <button type="button" class="btn btn-slate btn-xs" @click="uploadNotice = ''">关闭</button>
         </div>
 
-        <!-- 输入与上传/发送/纠偏/追加/停止控制栏 -->
-        <footer class="composer">
-          <input
-            ref="chatFileInput"
-            type="file"
-            class="hidden-file-input"
-            accept=".md,.markdown,.txt,.log,.csv,.json,.docx,.xlsx,.pdf"
-            @change="handleChatFileChange"
-          />
-          <button
-            type="button"
-            class="btn btn-slate"
-            :disabled="uploadBusy"
-            title="上传企业文档并自动解析入库到知识库"
-            @click="triggerChatFileUpload()"
-          >
-            {{ uploadBusy ? '上传中...' : '📎 上传文档' }}
-          </button>
-          <input
-            v-model="input"
-            class="composer-input"
-            :placeholder="
-              isRunning
-                ? '运行中：输入指令可点击「⚡ 纠偏」立即转向，或「📥 追加」轮后自动执行...'
-                : '输入业务问题或分析指令...'
-            "
-            @keyup.enter="handleComposerEnter()"
-          />
-          <button v-if="!isRunning" type="button" class="btn btn-primary" @click="submit()">
-            发送
-          </button>
-          <template v-else>
+        <!-- 流光环绕输入与上传/发送/纠偏/追加/停止控制栏 -->
+        <footer class="composer-box" :class="{ 'is-streaming': isRunning }">
+          <div class="composer-box-inner">
+            <input
+              ref="chatFileInput"
+              type="file"
+              class="hidden-file-input"
+              accept=".md,.markdown,.txt,.log,.csv,.json,.docx,.xlsx,.pdf"
+              @change="handleChatFileChange"
+            />
             <button
               type="button"
-              class="btn btn-amber"
-              :disabled="!input.trim()"
-              title="立即中断当前执行计划并按新指令纠偏"
-              @click="handleSteer()"
+              class="btn btn-slate"
+              :disabled="uploadBusy"
+              title="上传企业文档并自动解析入库到知识库"
+              @click="triggerChatFileUpload()"
             >
-              ⚡ 纠偏
+              <svg
+                class="ui-icon ui-icon--sm"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.85"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+              </svg>
+              <span>{{ uploadBusy ? '上传中...' : '上传文档' }}</span>
             </button>
-            <button
-              type="button"
-              class="btn btn-indigo"
-              :disabled="!input.trim()"
-              title="排队等待本轮完成后自动执行追加任务"
-              @click="handleFollowup()"
-            >
-              📥 追加
+            <input
+              v-model="input"
+              class="composer-input composer-input--borderless"
+              :placeholder="
+                isRunning
+                  ? '运行中：输入指令可点击「纠偏」立即转向，或「追加」轮后自动执行...'
+                  : '输入业务问题、SQL 分析指令或安全审计需求...'
+              "
+              @keyup.enter="handleComposerEnter()"
+            />
+            <button v-if="!isRunning" type="button" class="btn btn-primary" @click="submit()">
+              <span>发送</span>
+              <svg
+                class="ui-icon ui-icon--sm"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <line x1="22" y1="2" x2="11" y2="13" />
+                <polygon points="22 2 15 22 11 13 2 9 22 2" />
+              </svg>
             </button>
-            <button type="button" class="btn btn-red" @click="cancelTurn()">停止</button>
-          </template>
+            <template v-else>
+              <button
+                type="button"
+                class="btn btn-amber"
+                :disabled="!input.trim()"
+                title="立即中断当前执行计划并按新指令纠偏"
+                @click="handleSteer()"
+              >
+                <svg
+                  class="ui-icon ui-icon--sm"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.85"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                </svg>
+                <span>纠偏</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-indigo"
+                :disabled="!input.trim()"
+                title="排队等待本轮完成后自动执行追加任务"
+                @click="handleFollowup()"
+              >
+                <svg
+                  class="ui-icon ui-icon--sm"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.85"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+                  <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+                </svg>
+                <span>追加</span>
+              </button>
+              <button type="button" class="btn btn-red" @click="cancelTurn()">
+                <svg
+                  class="ui-icon ui-icon--sm"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <rect x="6" y="6" width="12" height="12" rx="2" />
+                </svg>
+                <span>停止</span>
+              </button>
+            </template>
+          </div>
         </footer>
       </section>
 
@@ -1453,7 +2714,7 @@ function eventAccent(eventType: string): string {
             :class="{ active: sidebarTab === 'inbox' }"
             @click="switchTab('inbox')"
           >
-            主管审批收件箱 (Inbox)
+            审批收件箱
             <span v-if="approvalInbox.length" class="inbox-count">{{ approvalInbox.length }}</span>
           </button>
         </div>
@@ -1558,7 +2819,102 @@ function eventAccent(eventType: string): string {
           :class="{ active: adminTab === tab.id }"
           @click="switchAdminTab(tab.id)"
         >
-          {{ tab.label }}
+          <svg
+            v-if="tab.id === 'overview'"
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <line x1="18" y1="20" x2="18" y2="10" />
+            <line x1="12" y1="20" x2="12" y2="4" />
+            <line x1="6" y1="20" x2="6" y2="14" />
+          </svg>
+          <svg
+            v-else-if="tab.id === 'knowledge'"
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+          </svg>
+          <svg
+            v-else-if="tab.id === 'skills'"
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M12 2L2 7l10 5 10-5-10-5z" />
+            <path d="m2 17 10 5 10-5" />
+            <path d="m2 12 10 5 10-5" />
+          </svg>
+          <svg
+            v-else-if="tab.id === 'security'"
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          </svg>
+          <svg
+            v-else-if="tab.id === 'memories'"
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <ellipse cx="12" cy="5" rx="9" ry="3" />
+            <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" />
+            <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
+          </svg>
+          <svg
+            v-else-if="tab.id === 'tasks'"
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="12" cy="12" r="10" />
+            <polyline points="12 6 12 12 16 14" />
+          </svg>
+          <svg
+            v-else
+            class="ui-icon ui-icon--sm"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M12 22v-5" />
+            <path d="M9 8V2" />
+            <path d="M15 8V2" />
+            <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+          </svg>
+          <span>{{ tab.label }}</span>
         </button>
       </div>
 
@@ -1569,7 +2925,22 @@ function eventAccent(eventType: string): string {
           :key="idx"
           class="alert-banner alert-banner-row"
         >
-          <span>🛡️ {{ alert }}</span>
+          <span class="inline-label">
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <line x1="12" y1="8" x2="12" y2="12" />
+              <line x1="12" y1="16" x2="12.01" y2="16" />
+            </svg>
+            {{ alert }}
+          </span>
           <button
             v-if="idx === 0"
             type="button"
@@ -1581,7 +2952,7 @@ function eventAccent(eventType: string): string {
         </div>
       </div>
 
-      <!-- Admin Tab 1: 总览 & FinOps -->
+      <!-- Admin Tab 1: 总览 & FinOps (Bento Dashboard) -->
       <section v-if="adminTab === 'overview'" class="panel admin-panel">
         <div class="admin-section-head">
           <div>
@@ -1597,38 +2968,66 @@ function eventAccent(eventType: string): string {
 
         <template v-if="adminOverview">
           <div class="kpi-grid">
-            <div class="kpi-card">
+            <div
+              class="spotlight-card bento-tint-1 kpi-card"
+              @mousemove="handleSpotlightMove"
+            >
               <span class="kpi-label">会话总数</span>
               <strong class="kpi-val">{{ adminOverview.sessions_count }}</strong>
+              <span class="kpi-foot">Active Sessions</span>
             </div>
-            <div class="kpi-card">
+            <div
+              class="spotlight-card bento-tint-2 kpi-card"
+              @mousemove="handleSpotlightMove"
+            >
               <span class="kpi-label">知识库文档</span>
               <strong class="kpi-val">{{ adminOverview.documents_count }}</strong>
+              <span class="kpi-foot">Hybrid RAG Docs</span>
             </div>
-            <div class="kpi-card">
+            <div
+              class="spotlight-card bento-tint-4 kpi-card"
+              @mousemove="handleSpotlightMove"
+            >
               <span class="kpi-label">已挂载 Tools</span>
               <strong class="kpi-val">{{ adminOverview.tools_count }}</strong>
+              <span class="kpi-foot">Governed Tools</span>
             </div>
-            <div class="kpi-card">
+            <div
+              class="spotlight-card bento-tint-1 kpi-card"
+              @mousemove="handleSpotlightMove"
+            >
               <span class="kpi-label">已加载 Skills</span>
               <strong class="kpi-val">{{ adminOverview.skills_count }}</strong>
+              <span class="kpi-foot">SKILL.md Modules</span>
             </div>
-            <div class="kpi-card">
+            <div
+              class="spotlight-card bento-tint-3 kpi-card"
+              @mousemove="handleSpotlightMove"
+            >
               <span class="kpi-label">待审批请求</span>
               <strong class="kpi-val kpi-amber">{{ adminOverview.pending_approvals_count }}</strong>
+              <span class="kpi-foot">Four-Eyes Queue</span>
             </div>
-            <div class="kpi-card">
+            <div
+              class="spotlight-card bento-tint-2 kpi-card"
+              @mousemove="handleSpotlightMove"
+            >
               <span class="kpi-label">定时任务</span>
               <strong class="kpi-val">{{ adminOverview.scheduled_tasks_count }}</strong>
+              <span class="kpi-foot">Cron / Interval</span>
             </div>
-            <div class="kpi-card">
+            <div
+              class="spotlight-card bento-tint-4 kpi-card"
+              @mousemove="handleSpotlightMove"
+            >
               <span class="kpi-label">凭证中继目标</span>
               <strong class="kpi-val">{{ adminOverview.credential_targets_count }}</strong>
+              <span class="kpi-foot">Vault Relays</span>
             </div>
           </div>
 
           <div class="admin-two-col">
-            <div class="sub-card">
+            <div class="spotlight-card sub-card" @mousemove="handleSpotlightMove">
               <h3 class="sub-card-title">运行时引擎与治理基座</h3>
               <dl class="kv-grid">
                 <dt>版本 / Profile</dt>
@@ -1657,7 +3056,7 @@ function eventAccent(eventType: string): string {
               </div>
             </div>
 
-            <div class="sub-card">
+            <div class="spotlight-card sub-card" @mousemove="handleSpotlightMove">
               <h3 class="sub-card-title">
                 FinOps Token &amp; USD 消耗统计（{{ adminOverview.usage_summary?.date || '今日' }}）
               </h3>
@@ -1685,27 +3084,29 @@ function eventAccent(eventType: string): string {
                 </div>
               </div>
 
-              <table v-if="departmentUsageEntries.length" class="data-table">
-                <thead>
-                  <tr>
-                    <th>部门</th>
-                    <th>Prompt</th>
-                    <th>Completion</th>
-                    <th>总 Tokens</th>
-                    <th>成本 (USD)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="row in departmentUsageEntries" :key="row.department">
-                    <td>{{ row.department }}</td>
-                    <td>{{ row.prompt_tokens }}</td>
-                    <td>{{ row.completion_tokens }}</td>
-                    <td>{{ row.tokens }}</td>
-                    <td>${{ row.cost_usd.toFixed(4) }}</td>
-                  </tr>
-                </tbody>
-              </table>
-              <div v-else class="empty-hint">今日暂无部门级 Token 计费记录。</div>
+              <div class="table-scroll">
+                <table v-if="departmentUsageEntries.length" class="data-table">
+                  <thead>
+                    <tr>
+                      <th>部门</th>
+                      <th>Prompt</th>
+                      <th>Completion</th>
+                      <th>总 Tokens</th>
+                      <th>成本 (USD)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="row in departmentUsageEntries" :key="row.department">
+                      <td>{{ row.department }}</td>
+                      <td>{{ row.prompt_tokens }}</td>
+                      <td>{{ row.completion_tokens }}</td>
+                      <td>{{ row.tokens }}</td>
+                      <td>${{ row.cost_usd.toFixed(4) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <div v-else class="empty-hint">今日暂无部门级 Token 计费记录。</div>
+              </div>
             </div>
           </div>
         </template>
@@ -1741,7 +3142,20 @@ function eventAccent(eventType: string): string {
               :disabled="uploadBusy"
               @click="triggerAdminFileUpload()"
             >
-              {{ uploadBusy ? '解析入库中...' : '📤 上传企业文档' }}
+              <svg
+                class="ui-icon ui-icon--sm"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.85"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+              <span>{{ uploadBusy ? '解析入库中...' : '上传企业文档' }}</span>
             </button>
             <button type="button" class="btn btn-slate" @click="fetchKnowledgeDocs()">
               ↻ 刷新
@@ -1750,46 +3164,61 @@ function eventAccent(eventType: string): string {
         </div>
 
         <div v-if="uploadNotice" class="success-banner">
-          <span>📎 {{ uploadNotice }}</span>
+          <span class="inline-label">
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            </svg>
+            {{ uploadNotice }}
+          </span>
           <button type="button" class="btn btn-slate btn-xs" @click="uploadNotice = ''">关闭</button>
         </div>
 
-        <table v-if="knowledgeDocs.length" class="data-table">
-          <thead>
-            <tr>
-              <th>文档来源</th>
-              <th>Doc ID</th>
-              <th>可见性 / 租户</th>
-              <th>父/子分块</th>
-              <th>内容预览</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="doc in knowledgeDocs" :key="doc.doc_id">
-              <td><strong>{{ doc.source }}</strong></td>
-              <td><code>{{ doc.doc_id }}</code></td>
-              <td>
-                <span class="status-pill" :class="doc.visibility === 'public' ? 'pill-green' : 'pill-blue'">
-                  {{ doc.visibility }}
-                </span>
-                <span v-if="doc.tenant_id" class="muted-text"> {{ doc.tenant_id }}</span>
-              </td>
-              <td>{{ doc.parent_count }} / {{ doc.chunk_count }}</td>
-              <td class="preview-cell">{{ doc.preview || '—' }}</td>
-              <td>
-                <button
-                  type="button"
-                  class="btn btn-red btn-sm"
-                  @click="deleteKnowledgeDoc(doc.doc_id)"
-                >
-                  删除
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-        <div v-else class="empty-hint">当前租户视图下暂无已索引文档。</div>
+        <div class="table-scroll">
+          <table v-if="knowledgeDocs.length" class="data-table">
+            <thead>
+              <tr>
+                <th>文档来源</th>
+                <th>Doc ID</th>
+                <th>可见性 / 租户</th>
+                <th>父/子分块</th>
+                <th>内容预览</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="doc in knowledgeDocs" :key="doc.doc_id">
+                <td><strong>{{ doc.source }}</strong></td>
+                <td><code>{{ doc.doc_id }}</code></td>
+                <td>
+                  <span class="status-pill" :class="doc.visibility === 'public' ? 'pill-green' : 'pill-blue'">
+                    {{ doc.visibility }}
+                  </span>
+                  <span v-if="doc.tenant_id" class="muted-text"> {{ doc.tenant_id }}</span>
+                </td>
+                <td>{{ doc.parent_count }} / {{ doc.chunk_count }}</td>
+                <td class="preview-cell">{{ doc.preview || '—' }}</td>
+                <td>
+                  <button
+                    type="button"
+                    class="btn btn-red btn-sm"
+                    @click="deleteKnowledgeDoc(doc.doc_id)"
+                  >
+                    删除
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-else class="empty-hint">当前租户视图下暂无已索引文档。</div>
+        </div>
       </section>
 
       <!-- Admin Tab 3: Skill 治理 -->
@@ -1809,12 +3238,24 @@ function eventAccent(eventType: string): string {
         <div v-if="skillReadiness.length" class="cards-grid">
           <div v-for="sk in skillReadiness" :key="sk.skill_name" class="sub-card">
             <div class="skill-card-head">
-              <strong>🧩 {{ sk.skill_name }}</strong>
-              <div class="chips-wrap">
-                <span
-                  class="status-pill"
-                  :class="sk.ready ? 'pill-green' : 'pill-red'"
+              <strong class="inline-label">
+                <svg
+                  class="ui-icon ui-icon--sm"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.85"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
                 >
+                  <path d="M12 2L2 7l10 5 10-5-10-5z" />
+                  <path d="m2 17 10 5 10-5" />
+                  <path d="m2 12 10 5 10-5" />
+                </svg>
+                {{ sk.skill_name }}
+              </strong>
+              <div class="chips-wrap">
+                <span class="status-pill" :class="sk.ready ? 'pill-green' : 'pill-red'">
                   {{ sk.ready ? 'Ready' : 'Not Ready' }}
                 </span>
                 <span
@@ -1895,77 +3336,81 @@ function eventAccent(eventType: string): string {
 
         <div class="sub-card">
           <h3 class="sub-card-title">ACP 动态访问控制规则 ({{ policyRules.length }})</h3>
-          <table v-if="policyRules.length" class="data-table">
-            <thead>
-              <tr>
-                <th>Rule ID</th>
-                <th>模式</th>
-                <th>动作</th>
-                <th>作用工具</th>
-                <th>角色限制</th>
-                <th>说明 / 原因</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="rule in policyRules" :key="rule.id">
-                <td><code>{{ rule.id }}</code></td>
-                <td><span class="status-pill pill-slate">{{ rule.mode }}</span></td>
-                <td>
-                  <span
-                    class="status-pill"
-                    :class="
-                      rule.action === 'deny'
-                        ? 'pill-red'
-                        : rule.action === 'ask'
-                          ? 'pill-amber'
-                          : 'pill-green'
-                    "
-                  >
-                    {{ rule.action }}
-                  </span>
-                </td>
-                <td>{{ rule.tools.join(', ') || '*' }}</td>
-                <td>{{ rule.roles.length ? rule.roles.join(', ') : 'All' }}</td>
-                <td>{{ rule.reason || rule.description || '—' }}</td>
-              </tr>
-            </tbody>
-          </table>
-          <div v-else class="empty-hint">当前无 ACP 策略规则或无权限查看。</div>
+          <div class="table-scroll">
+            <table v-if="policyRules.length" class="data-table">
+              <thead>
+                <tr>
+                  <th>Rule ID</th>
+                  <th>模式</th>
+                  <th>动作</th>
+                  <th>作用工具</th>
+                  <th>角色限制</th>
+                  <th>说明 / 原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="rule in policyRules" :key="rule.id">
+                  <td><code>{{ rule.id }}</code></td>
+                  <td><span class="status-pill pill-slate">{{ rule.mode }}</span></td>
+                  <td>
+                    <span
+                      class="status-pill"
+                      :class="
+                        rule.action === 'deny'
+                          ? 'pill-red'
+                          : rule.action === 'ask'
+                            ? 'pill-amber'
+                            : 'pill-green'
+                      "
+                    >
+                      {{ rule.action }}
+                    </span>
+                  </td>
+                  <td>{{ rule.tools.join(', ') || '*' }}</td>
+                  <td>{{ rule.roles.length ? rule.roles.join(', ') : 'All' }}</td>
+                  <td>{{ rule.reason || rule.description || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="empty-hint">当前无 ACP 策略规则或无权限查看。</div>
+          </div>
         </div>
 
         <div class="sub-card">
           <h3 class="sub-card-title">Topic 话题准入守卫规则 ({{ topicRules.length }})</h3>
-          <table v-if="topicRules.length" class="data-table">
-            <thead>
-              <tr>
-                <th>Rule ID</th>
-                <th>动作</th>
-                <th>关键词 / 正则</th>
-                <th>状态</th>
-                <th>说明</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="tr in topicRules" :key="tr.rule_id">
-                <td><code>{{ tr.rule_id }}</code></td>
-                <td>
-                  <span
-                    class="status-pill"
-                    :class="tr.action === 'block' ? 'pill-red' : 'pill-amber'"
-                  >
-                    {{ tr.action }}
-                  </span>
-                </td>
-                <td>
-                  {{ tr.keywords.join(', ') }}
-                  <code v-if="tr.regex"> /{{ tr.regex }}/</code>
-                </td>
-                <td>{{ tr.enabled ? '启用' : '停用' }}</td>
-                <td>{{ tr.reason || tr.redirect_message || '—' }}</td>
-              </tr>
-            </tbody>
-          </table>
-          <div v-else class="empty-hint">当前未配置 Topic 话题拦截规则。</div>
+          <div class="table-scroll">
+            <table v-if="topicRules.length" class="data-table">
+              <thead>
+                <tr>
+                  <th>Rule ID</th>
+                  <th>动作</th>
+                  <th>关键词 / 正则</th>
+                  <th>状态</th>
+                  <th>说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="tr in topicRules" :key="tr.rule_id">
+                  <td><code>{{ tr.rule_id }}</code></td>
+                  <td>
+                    <span
+                      class="status-pill"
+                      :class="tr.action === 'block' ? 'pill-red' : 'pill-amber'"
+                    >
+                      {{ tr.action }}
+                    </span>
+                  </td>
+                  <td>
+                    {{ tr.keywords.join(', ') }}
+                    <code v-if="tr.regex"> /{{ tr.regex }}/</code>
+                  </td>
+                  <td>{{ tr.enabled ? '启用' : '停用' }}</td>
+                  <td>{{ tr.reason || tr.redirect_message || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="empty-hint">当前未配置 Topic 话题拦截规则。</div>
+          </div>
         </div>
 
         <div class="sub-card">
@@ -2111,7 +3556,21 @@ function eventAccent(eventType: string): string {
         </div>
 
         <div v-if="taskRunNotice" class="success-banner">
-          <span>⏰ {{ taskRunNotice }}</span>
+          <span class="inline-label">
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <circle cx="12" cy="12" r="10" />
+              <polyline points="12 6 12 12 16 14" />
+            </svg>
+            {{ taskRunNotice }}
+          </span>
           <button type="button" class="btn btn-slate btn-xs" @click="taskRunNotice = ''">
             关闭
           </button>
@@ -2120,7 +3579,21 @@ function eventAccent(eventType: string): string {
         <div v-if="scheduledTasks.length" class="cards-grid">
           <div v-for="t in scheduledTasks" :key="t.task_id" class="sub-card">
             <div class="skill-card-head">
-              <strong>⏰ {{ t.name }}</strong>
+              <strong class="inline-label">
+                <svg
+                  class="ui-icon ui-icon--sm"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.85"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <circle cx="12" cy="12" r="10" />
+                  <polyline points="12 6 12 12 16 14" />
+                </svg>
+                {{ t.name }}
+              </strong>
               <span class="status-pill" :class="t.enabled ? 'pill-green' : 'pill-slate'">
                 {{ t.enabled ? '启用中' : '已停用' }}
               </span>
@@ -2176,12 +3649,28 @@ function eventAccent(eventType: string): string {
             :class="{ active: activePluginTab?.id === pt.id }"
             @click="selectPluginSubTab(pt.id)"
           >
-            {{ pt.icon || '🧩' }} {{ pt.title }}
+            {{ pt.icon || '' }} {{ pt.title }}
           </button>
         </div>
 
         <div v-if="pluginNotice" class="success-banner">
-          <span>🔌 {{ pluginNotice }}</span>
+          <span class="inline-label">
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 22v-5" />
+              <path d="M9 8V2" />
+              <path d="M15 8V2" />
+              <path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z" />
+            </svg>
+            {{ pluginNotice }}
+          </span>
           <button type="button" class="btn btn-slate btn-xs" @click="pluginNotice = ''">
             关闭
           </button>
@@ -2190,7 +3679,7 @@ function eventAccent(eventType: string): string {
         <template v-if="activePluginTab">
           <div class="sub-card">
             <div class="skill-card-head">
-              <strong>{{ activePluginTab.icon || '🧩' }} {{ activePluginTab.title }}</strong>
+              <strong>{{ activePluginTab.title }}</strong>
               <code class="inbox-id">{{ activePluginTab.endpoint }}</code>
             </div>
             <div v-if="activePluginTab.subtitle" class="muted-text">
@@ -2243,52 +3732,124 @@ function eventAccent(eventType: string): string {
             </div>
           </div>
 
-          <table v-if="pluginItems.length" class="data-table">
-            <thead>
-              <tr>
-                <th v-for="col in getPluginColumns(activePluginTab)" :key="col.key">
-                  {{ col.label }}
-                </th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="(item, idx) in pluginItems"
-                :key="getPluginItemId(item, activePluginTab) || idx"
-              >
-                <td v-for="col in getPluginColumns(activePluginTab)" :key="col.key">
-                  {{ formatPluginCell(col.key, item[col.key]) }}
-                </td>
-                <td>
-                  <div class="action-row">
-                    <button
-                      v-if="pluginSupportsTest(activePluginTab) && getPluginItemId(item, activePluginTab)"
-                      type="button"
-                      class="btn btn-indigo btn-xs"
-                      :disabled="pluginBusy"
-                      @click="handleTestPluginItem(getPluginItemId(item, activePluginTab))"
-                    >
-                      ▶ 测试
-                    </button>
-                    <button
-                      v-if="pluginSupportsDelete(activePluginTab) && getPluginItemId(item, activePluginTab)"
-                      type="button"
-                      class="btn btn-red btn-xs"
-                      :disabled="pluginBusy"
-                      @click="handleDeletePluginItem(getPluginItemId(item, activePluginTab))"
-                    >
-                      删除
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-          <div v-else class="empty-hint">当前插件暂无已配置条目。</div>
+          <div class="table-scroll">
+            <table v-if="pluginItems.length" class="data-table">
+              <thead>
+                <tr>
+                  <th v-for="col in getPluginColumns(activePluginTab)" :key="col.key">
+                    {{ col.label }}
+                  </th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="(item, idx) in pluginItems"
+                  :key="getPluginItemId(item, activePluginTab) || idx"
+                >
+                  <td v-for="col in getPluginColumns(activePluginTab)" :key="col.key">
+                    {{ formatPluginCell(col.key, item[col.key]) }}
+                  </td>
+                  <td>
+                    <div class="action-row">
+                      <button
+                        v-if="pluginSupportsTest(activePluginTab) && getPluginItemId(item, activePluginTab)"
+                        type="button"
+                        class="btn btn-indigo btn-xs"
+                        :disabled="pluginBusy"
+                        @click="handleTestPluginItem(getPluginItemId(item, activePluginTab))"
+                      >
+                        ▶ 测试
+                      </button>
+                      <button
+                        v-if="pluginSupportsDelete(activePluginTab) && getPluginItemId(item, activePluginTab)"
+                        type="button"
+                        class="btn btn-red btn-xs"
+                        :disabled="pluginBusy"
+                        @click="handleDeletePluginItem(getPluginItemId(item, activePluginTab))"
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="empty-hint">当前插件暂无已配置条目。</div>
+          </div>
         </template>
         <div v-else class="empty-hint">未检测到已声明管理台界面的扩展插件。</div>
       </section>
+    </div>
+
+    <!-- ===================================================================== -->
+    <!-- 全局 ⌘K / Ctrl+K 命令面板 (Command Palette)                           -->
+    <!-- ===================================================================== -->
+    <div v-if="showCmdk" class="modal-backdrop" @click.self="closeCmdk()">
+      <div class="cmdk-card" role="dialog" aria-modal="true" aria-label="全局命令面板">
+        <div class="cmdk-input-row">
+          <svg
+            class="ui-icon cmdk-search-icon"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.85"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <input
+            ref="cmdkInputRef"
+            v-model="cmdkQuery"
+            class="cmdk-input"
+            placeholder="搜索操作、明暗主题、5 款皮肤、场景预设、管理台或近期会话..."
+          />
+          <kbd class="kbd-chip">ESC</kbd>
+        </div>
+
+        <div class="cmdk-list">
+          <div v-if="!filteredCmdkItems.length" class="empty-hint">
+            未找到匹配「{{ cmdkQuery }}」的命令或会话。
+          </div>
+          <button
+            v-for="(item, idx) in filteredCmdkItems"
+            :id="`cmdk-opt-${idx}`"
+            :key="item.id"
+            type="button"
+            class="cmdk-item"
+            :class="{ selected: idx === cmdkIndex }"
+            @mouseenter="cmdkIndex = idx"
+            @click="runCmdkItem(item)"
+          >
+            <div class="cmdk-item-main">
+              <span class="cmdk-group-tag">{{ item.group }}</span>
+              <span class="cmdk-item-copy">
+                <strong>{{ item.title }}</strong>
+                <span>{{ item.subtitle }}</span>
+              </span>
+            </div>
+            <div class="cmdk-item-right">
+              <span v-if="item.swatches" class="swatch-trio" aria-hidden="true">
+                <span
+                  v-for="(hex, swIdx) in item.swatches"
+                  :key="swIdx"
+                  class="swatch-dot"
+                  :style="{ backgroundColor: hex }"
+                ></span>
+              </span>
+              <span v-if="item.active" class="cmdk-active-pill">当前</span>
+            </div>
+          </button>
+        </div>
+
+        <div class="cmdk-footer">
+          <span><kbd class="kbd-chip">↑</kbd> <kbd class="kbd-chip">↓</kbd> 选择</span>
+          <span><kbd class="kbd-chip">↵</kbd> 执行</span>
+          <span><kbd class="kbd-chip">ESC</kbd> 关闭</span>
+        </div>
+      </div>
     </div>
 
     <!-- ===================================================================== -->
@@ -2297,12 +3858,22 @@ function eventAccent(eventType: string): string {
     <div v-if="showAuthModal" class="modal-backdrop" @click.self="showAuthModal = false">
       <div class="modal-card">
         <div class="modal-head">
-          <h3 class="modal-title">👤 身份认证与多角色切号</h3>
-          <button
-            type="button"
-            class="btn btn-slate btn-sm"
-            @click="showAuthModal = false"
-          >
+          <h3 class="modal-title inline-label">
+            <svg
+              class="ui-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+            身份认证与多角色切号
+          </h3>
+          <button type="button" class="btn btn-slate btn-sm" @click="showAuthModal = false">
             关闭
           </button>
         </div>
@@ -2332,8 +3903,19 @@ function eventAccent(eventType: string): string {
 
         <!-- 一键切换演示账号 -->
         <div v-if="demoAccounts.length" class="auth-section">
-          <div class="auth-section-label">
-            ⚡ 演示账号一键切换（体验 admin 管理台 &amp; analyst/supervisor 四眼审批）
+          <div class="auth-section-label inline-label">
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+            </svg>
+            演示账号一键切换（体验 admin 管理台 &amp; analyst/supervisor 四眼审批）
           </div>
           <div class="demo-accounts-grid">
             <button
@@ -2358,7 +3940,22 @@ function eventAccent(eventType: string): string {
 
         <!-- 用户名 / 密码登录 -->
         <div class="auth-section">
-          <div class="auth-section-label">🔑 账号密码登录（签发 HS256 JWT）</div>
+          <div class="auth-section-label inline-label">
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <circle cx="7.5" cy="15.5" r="5.5" />
+              <path d="m21 2-9.6 9.6" />
+              <path d="m15.5 7.5 3 3L22 7l-3-3" />
+            </svg>
+            账号密码登录（签发 HS256 JWT）
+          </div>
           <div class="auth-form-grid">
             <input
               v-model="loginUsername"
@@ -2387,7 +3984,21 @@ function eventAccent(eventType: string): string {
 
         <!-- 原始 Bearer JWT / X-API-Key 输入 -->
         <div class="auth-section">
-          <div class="auth-section-label">🪪 手动配置 Bearer JWT / X-API-Key</div>
+          <div class="auth-section-label inline-label">
+            <svg
+              class="ui-icon ui-icon--sm"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.85"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+            手动配置 Bearer JWT / X-API-Key
+          </div>
           <div class="auth-token-row">
             <input
               v-model="authToken"
@@ -2413,103 +4024,142 @@ function eventAccent(eventType: string): string {
 </template>
 
 <style scoped>
+/* ============================================================================
+ * Workbench Shell & Floating Glass Ambiance
+ * ============================================================================ */
 .workbench-shell {
   min-height: 100vh;
   padding: 14px 18px;
-  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: 12px;
-  background: #0b1120;
-  color: #f8fafc;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background-color: var(--bg-root);
+  background-image: var(--bg-ambient);
+  background-size: var(--bg-ambient-size);
+  background-attachment: fixed;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  transition: background-color 260ms ease, color 220ms ease;
 }
 
+.inline-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ============================================================================
+ * Global Topbar
+ * ============================================================================ */
 .topbar {
-  background: #1e293b;
-  border: 1px solid #334155;
-  border-radius: 12px;
-  padding: 10px 14px;
+  background: var(--bg-surface);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-sm);
+  padding: 9px 14px;
   display: flex;
   justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
   gap: 10px;
+  position: relative;
+  z-index: 40;
 }
 
 .brand-group {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
   flex-wrap: wrap;
 }
 
 .brand-heading {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
+}
+
+.brand-logo {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-control);
+  background: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-sm);
 }
 
 .brand-title {
   margin: 0;
-  font-size: 18px;
+  font-family: var(--font-display);
+  font-size: 17px;
   font-weight: 700;
-  color: #f8fafc;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
 }
 
 .version-pill {
-  background: #1e3a8a;
-  color: #bfdbfe;
-  border: 1px solid #2563eb;
-  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
   padding: 2px 8px;
   font-size: 11px;
   font-weight: 600;
+  font-family: var(--font-mono);
 }
 
 .mode-switcher {
   display: inline-flex;
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
   padding: 3px;
-  gap: 4px;
+  gap: 3px;
 }
 
 .mode-btn {
   background: transparent;
-  color: #94a3b8;
+  color: var(--text-muted);
   border: none;
-  border-radius: 7px;
-  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  padding: 6px 13px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-}
-
-.mode-btn.active {
-  background: #2563eb;
-  color: #ffffff;
-}
-
-.session-pill {
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 999px;
-  padding: 4px 10px;
-  font-size: 12px;
-  color: #cbd5e1;
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  transition:
+    background 220ms var(--ease-spring),
+    color 180ms ease,
+    transform 200ms var(--ease-spring),
+    box-shadow 220ms ease;
 }
 
-.seq-badge {
-  background: #1d4ed8;
-  color: #eff6ff;
-  border-radius: 999px;
-  padding: 1px 7px;
-  font-size: 11px;
+.mode-btn:hover:not(.active) {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.mode-btn.active {
+  background: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  box-shadow: var(--shadow-sm);
+}
+
+.mode-badge {
+  background: var(--amber);
+  color: #ffffff;
+  border-radius: var(--radius-pill);
+  padding: 0 6px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 700;
 }
 
 .controls-group {
@@ -2519,26 +4169,245 @@ function eventAccent(eventType: string): string {
   flex-wrap: wrap;
 }
 
-.user-badge-btn {
-  background: #0f172a;
-  color: #f8fafc;
-  border: 1px solid #475569;
-  border-radius: 10px;
+/* ⌘K Trigger */
+.cmdk-trigger {
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  padding: 6px 10px 6px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transition:
+    border-color 180ms ease,
+    background 180ms ease,
+    color 180ms ease,
+    box-shadow 220ms ease;
+}
+
+.cmdk-trigger:hover {
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.kbd-chip {
+  background: var(--bg-card);
+  color: var(--text-muted);
+  border: 1px solid var(--border-default);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+/* 3-State Theme Segmented Control */
+.theme-segmented {
+  display: inline-flex;
+  align-items: center;
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  padding: 3px;
+  gap: 2px;
+}
+
+.theme-seg-btn {
+  width: 28px;
+  height: 26px;
+  border-radius: var(--radius-pill);
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 200ms var(--ease-spring), color 180ms ease, box-shadow 200ms ease;
+}
+
+.theme-seg-btn:hover:not(.active) {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.theme-seg-btn.active {
+  background: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  box-shadow: var(--shadow-sm);
+}
+
+/* 5-Skin StyleKit Dropdown */
+.stylekit-wrap {
+  position: relative;
+}
+
+.stylekit-trigger {
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
   padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  transition: border-color 180ms ease, background 180ms ease, box-shadow 200ms ease;
+}
+
+.stylekit-trigger:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+}
+
+.swatch-trio {
+  display: inline-flex;
+  align-items: center;
+}
+
+.swatch-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid var(--bg-elevated);
+  margin-left: -3px;
+  box-shadow: 0 0 0 1px var(--border-subtle);
+}
+
+.swatch-dot:first-child {
+  margin-left: 0;
+}
+
+.swatch-trio--lg .swatch-dot {
+  width: 12px;
+  height: 12px;
+}
+
+.stylekit-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 8px);
+  width: 248px;
+  background: var(--bg-elevated);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-lg);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  z-index: 120;
+}
+
+.stylekit-menu-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 8px 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.stylekit-menu-mode {
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border-radius: var(--radius-pill);
+  padding: 1px 7px;
+  font-size: 10px;
+}
+
+.stylekit-option {
+  width: 100%;
+  background: transparent;
+  color: var(--text-primary);
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  padding: 8px 9px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  transition: background 160ms ease, border-color 160ms ease;
+}
+
+.stylekit-option:hover {
+  background: var(--bg-hover);
+}
+
+.stylekit-option.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.stylekit-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.stylekit-option-text strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.stylekit-option-text span {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stylekit-check {
+  color: var(--accent-primary);
+}
+
+/* User Identity Badge */
+.user-badge-btn {
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  padding: 4px 8px 4px 6px;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   cursor: pointer;
   text-align: left;
+  transition: border-color 180ms ease, background 180ms ease, box-shadow 200ms ease;
 }
 
 .user-badge-btn:hover {
-  border-color: #3b82f6;
-  background: #172554;
+  border-color: var(--accent-border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
 }
 
 .user-avatar {
-  font-size: 15px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .user-info {
@@ -2550,57 +4419,161 @@ function eventAccent(eventType: string): string {
 
 .user-meta {
   font-size: 10px;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .user-switch-tag {
-  background: #1d4ed8;
-  color: #eff6ff;
-  border-radius: 6px;
-  padding: 2px 6px;
-  font-size: 11px;
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  padding: 2px 7px;
+  font-size: 10px;
   font-weight: 600;
 }
 
+/* ============================================================================
+ * Chat Session & Branch Control Strip (.chat-subbar)
+ * ============================================================================ */
+.chat-subbar {
+  background: var(--bg-surface);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
+  padding: 7px 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  box-shadow: var(--shadow-sm);
+}
+
+.subbar-left,
+.subbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.session-pill {
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  padding: 4px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.orb-status-text {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-primary);
+}
+
+.pill-divider {
+  width: 1px;
+  height: 11px;
+  background: var(--border-default);
+}
+
+.seq-badge {
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-pill);
+  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+}
+
+.branch-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  padding: 3px 7px;
+}
+
+.branch-icon {
+  color: var(--accent-secondary);
+}
+
+.branch-select {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  padding: 4px 8px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.branch-input {
+  width: 120px;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+/* Audit Banner */
 .audit-banner {
-  border-radius: 8px;
-  padding: 8px 14px;
+  border-radius: var(--radius-card);
+  padding: 9px 14px;
   font-size: 13px;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .audit-valid {
-  background: #052e16;
-  border: 1px solid #16a34a;
-  color: #86efac;
+  background: var(--emerald-soft);
+  border: 1px solid var(--emerald-border);
+  color: var(--emerald-text);
 }
 
 .audit-invalid {
-  background: #450a0a;
-  border: 1px solid #dc2626;
-  color: #fca5a5;
+  background: var(--rose-soft);
+  border: 1px solid var(--rose-border);
+  color: var(--rose-text);
 }
 
-/* 对话工作台三栏网格 */
+/* ============================================================================
+ * 3-Column Chat Layout & Glass Panels
+ * ============================================================================ */
 .chat-layout {
   flex: 1;
   display: grid;
-  grid-template-columns: 250px minmax(0, 1fr) 340px;
+  grid-template-columns: 256px minmax(0, 1fr) 340px;
   gap: 14px;
   min-height: 0;
+  transition: grid-template-columns 260ms var(--ease-spring);
 }
 
 .chat-layout.sessions-collapsed {
-  grid-template-columns: 54px minmax(0, 1fr) 340px;
+  grid-template-columns: 56px minmax(0, 1fr) 340px;
 }
 
 .panel {
-  background: #1e293b;
-  border: 1px solid #334155;
-  border-radius: 12px;
+  background: var(--bg-canvas);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-md);
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -2608,14 +4581,15 @@ function eventAccent(eventType: string): string {
   min-width: 0;
 }
 
-.sessions-sidebar,
-.sidebar-panel {
-  max-height: calc(100vh - 108px);
+.sessions-sidebar {
+  background: var(--bg-sidebar);
+  max-height: calc(100vh - 156px);
   overflow: hidden;
 }
 
+.sidebar-panel,
 .main-panel {
-  max-height: calc(100vh - 108px);
+  max-height: calc(100vh - 156px);
   overflow: hidden;
 }
 
@@ -2628,11 +4602,13 @@ function eventAccent(eventType: string): string {
 
 .sessions-title {
   font-size: 13px;
-  color: #e2e8f0;
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .new-session-btn {
   width: 100%;
+  justify-content: center;
   padding: 8px 12px;
 }
 
@@ -2643,13 +4619,19 @@ function eventAccent(eventType: string): string {
 .session-search-input,
 .session-rename-input {
   width: 100%;
-  box-sizing: border-box;
-  background: #0f172a;
-  color: #f8fafc;
-  border: 1px solid #475569;
-  border-radius: 7px;
-  padding: 6px 9px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  padding: 7px 10px;
   font-size: 12px;
+  outline: none;
+  transition: border-color 180ms ease;
+}
+
+.session-search-input:focus,
+.session-rename-input:focus {
+  border-color: var(--accent-primary);
 }
 
 .sessions-list {
@@ -2661,24 +4643,31 @@ function eventAccent(eventType: string): string {
 }
 
 .session-item {
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 8px;
-  padding: 8px 9px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: 9px 10px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 5px;
+  transition:
+    background 180ms ease,
+    border-color 180ms ease,
+    transform 180ms var(--ease-spring),
+    box-shadow 180ms ease;
 }
 
 .session-item:hover {
-  border-color: #475569;
-  background: #172033;
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+  transform: translateY(-1px);
 }
 
 .session-item.active {
-  border-color: #3b82f6;
-  background: #172554;
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  box-shadow: var(--shadow-sm);
 }
 
 .session-item-top {
@@ -2691,7 +4680,7 @@ function eventAccent(eventType: string): string {
 .session-item-title {
   font-size: 12px;
   font-weight: 600;
-  color: #f1f5f9;
+  color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2699,25 +4688,31 @@ function eventAccent(eventType: string): string {
 
 .session-item-actions {
   display: inline-flex;
-  gap: 3px;
+  gap: 2px;
   flex-shrink: 0;
 }
 
 .icon-btn {
   background: transparent;
+  color: var(--text-muted);
   border: 1px solid transparent;
-  border-radius: 5px;
-  padding: 2px 4px;
-  font-size: 11px;
+  border-radius: 6px;
+  padding: 3px 4px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 160ms ease, color 160ms ease;
 }
 
 .icon-btn:hover:not(:disabled) {
-  background: #334155;
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .icon-btn-danger:hover:not(:disabled) {
-  background: #7f1d1d;
+  background: var(--rose-soft);
+  color: var(--rose-text);
 }
 
 .session-edit-row {
@@ -2729,37 +4724,54 @@ function eventAccent(eventType: string): string {
 .session-item-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   flex-wrap: wrap;
   font-size: 10px;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .session-branch-tag {
-  color: #a5b4fc;
+  color: var(--accent-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--font-mono);
 }
 
+/* Presets Bar (Compact when chat active) */
 .presets-bar {
   display: flex;
-  gap: 8px;
+  gap: 7px;
   flex-wrap: wrap;
 }
 
 .preset-btn {
-  background: #334155;
-  color: #f8fafc;
-  border: 1px solid #475569;
-  border-radius: 6px;
-  padding: 5px 9px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  padding: 5px 11px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: 11px;
+  font-weight: 500;
+  transition:
+    background 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease,
+    transform 180ms var(--ease-spring);
 }
 
 .preset-btn:hover:not(:disabled) {
-  background: #475569;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+  transform: translateY(-1px);
 }
 
-.skills-row {
+/* Status Chips, Alerts, Artifacts & Subagents */
+.skills-row,
+.steering-row,
+.artifacts-row {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2768,17 +4780,97 @@ function eventAccent(eventType: string): string {
 }
 
 .row-label {
-  color: #94a3b8;
+  color: var(--text-muted);
   font-size: 12px;
+  font-weight: 500;
 }
 
 .skill-chip {
-  background: #0c4a6e;
-  color: #7dd3fc;
-  border: 1px solid #0284c7;
-  border-radius: 999px;
+  background: var(--cyan-soft);
+  color: var(--cyan-text);
+  border: 1px solid var(--cyan-border);
+  border-radius: var(--radius-pill);
   padding: 2px 9px;
   font-size: 11px;
+  font-weight: 600;
+}
+
+.steering-pill {
+  background: var(--orange-soft);
+  color: var(--orange-text);
+  border: 1px solid var(--orange-border);
+  border-radius: var(--radius-pill);
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.artifact-chip {
+  background: var(--emerald-soft);
+  color: var(--emerald-text);
+  border: 1px solid var(--emerald-border);
+  border-radius: var(--radius-pill);
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: transform 180ms var(--ease-spring), box-shadow 180ms ease;
+}
+
+.artifact-chip:hover,
+.artifact-chip.active {
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+
+.artifact-inspector {
+  background: var(--emerald-soft);
+  border: 1px solid var(--emerald-border);
+  border-radius: var(--radius-card);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.artifact-inspector-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.artifact-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--emerald-text);
+}
+
+.artifact-id {
+  background: var(--bg-card);
+  color: var(--emerald-text);
+  border: 1px solid var(--emerald-border);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.artifact-chars {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.artifact-content {
+  max-height: 240px;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .alerts-stack {
@@ -2788,10 +4880,10 @@ function eventAccent(eventType: string): string {
 }
 
 .alert-banner {
-  background: #450a0a;
-  border: 1px solid #ef4444;
-  color: #fecaca;
-  border-radius: 8px;
+  background: var(--rose-soft);
+  border: 1px solid var(--rose-border);
+  color: var(--rose-text);
+  border-radius: var(--radius-control);
   padding: 8px 12px;
   font-size: 12px;
 }
@@ -2804,10 +4896,10 @@ function eventAccent(eventType: string): string {
 }
 
 .success-banner {
-  background: #052e16;
-  border: 1px solid #22c55e;
-  color: #bbf7d0;
-  border-radius: 8px;
+  background: var(--emerald-soft);
+  border: 1px solid var(--emerald-border);
+  color: var(--emerald-text);
+  border-radius: var(--radius-control);
   padding: 7px 12px;
   font-size: 12px;
   display: flex;
@@ -2823,19 +4915,19 @@ function eventAccent(eventType: string): string {
 }
 
 .subagent-badge {
-  background: #1e1b4b;
-  border: 1px solid #6366f1;
-  border-radius: 8px;
-  padding: 8px 12px;
+  background: var(--violet-soft);
+  border: 1px solid var(--violet-border);
+  border-radius: var(--radius-card);
+  padding: 9px 12px;
   font-size: 12px;
 }
 
 .sub-running {
-  border-color: #a855f7;
+  border-color: var(--violet);
 }
 
 .sub-done {
-  border-color: #10b981;
+  border-color: var(--emerald-border);
 }
 
 .subagent-head {
@@ -2843,63 +4935,68 @@ function eventAccent(eventType: string): string {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  color: #e0e7ff;
+  color: var(--violet-text);
 }
 
 .sub-tag {
-  background: #312e81;
-  color: #c7d2fe;
-  border-radius: 4px;
-  padding: 1px 6px;
-  font-size: 11px;
+  background: var(--bg-card);
+  color: var(--violet-text);
+  border: 1px solid var(--violet-border);
+  border-radius: var(--radius-pill);
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .sub-status {
   margin-left: auto;
   font-size: 11px;
-  color: #6ee7b7;
+  font-weight: 700;
+  color: var(--emerald-text);
   text-transform: uppercase;
 }
 
 .subagent-meta {
   display: flex;
   gap: 10px;
-  color: #94a3b8;
+  color: var(--text-muted);
   font-size: 11px;
   margin-top: 4px;
+  font-family: var(--font-mono);
 }
 
 .subagent-text {
   margin-top: 4px;
-  color: #cbd5e1;
+  color: var(--text-secondary);
   white-space: pre-wrap;
 }
 
 .thinking-box {
-  background: #0f172a;
-  border: 1px solid #334155;
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
   padding: 9px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-card);
 }
 
 .thinking-summary {
   cursor: pointer;
-  color: #fbbf24;
-  font-size: 13px;
-  font-weight: 600;
+  color: var(--amber-text);
+  font-size: 12px;
+  font-weight: 700;
 }
 
 .thinking-list {
   margin: 8px 0 0 18px;
-  font-size: 13px;
-  color: #cbd5e1;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.55;
 }
 
 .approval-card,
 .inbox-card {
-  background: #451a03;
-  border: 1px solid #f59e0b;
-  border-radius: 10px;
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  border-radius: var(--radius-card);
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -2907,39 +5004,115 @@ function eventAccent(eventType: string): string {
 }
 
 .inbox-card {
-  background: #0f172a;
-  border-color: #d97706;
+  background: var(--bg-card);
+  border-color: var(--amber-border);
 }
 
 .approval-title {
   font-weight: 700;
-  color: #fcd34d;
-  font-size: 14px;
+  color: var(--amber-text);
+  font-size: 13px;
 }
 
 .approval-reason {
   font-size: 12px;
-  color: #fde68a;
+  color: var(--text-secondary);
 }
 
 .code-block {
   margin: 0;
-  background: #020617;
-  color: #e2e8f0;
-  padding: 8px;
-  border-radius: 6px;
+  background: var(--bg-code);
+  color: var(--text-code);
+  border: 1px solid var(--border-subtle);
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
   font-size: 11px;
   overflow: auto;
 }
 
-/* 多轮对话气泡区与 Markdown 样式 */
+/* Clarification Card */
+.question-card {
+  background: var(--cyan-soft);
+  border: 1px solid var(--cyan-border);
+  border-radius: var(--radius-card);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.question-title {
+  font-weight: 700;
+  color: var(--cyan-text);
+  font-size: 13px;
+}
+
+.question-options {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.option-pill {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--cyan-border);
+  border-radius: var(--radius-control);
+  padding: 7px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  transition: background 160ms ease, border-color 160ms ease;
+}
+
+.option-pill:hover {
+  border-color: var(--cyan);
+  background: var(--bg-elevated);
+}
+
+.option-pill.selected {
+  background: var(--cyan);
+  border-color: var(--cyan);
+  color: #ffffff;
+}
+
+.option-label {
+  font-weight: 600;
+}
+
+.option-desc {
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.question-hint {
+  font-size: 11px;
+  color: var(--cyan-text);
+}
+
+.question-input {
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--cyan-border);
+  border-radius: var(--radius-control);
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+/* ============================================================================
+ * Chat Feed, Bubbles & Asymmetric Bento Welcome Studio
+ * ============================================================================ */
 .answer-box {
   flex: 1;
   min-height: 200px;
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 10px;
-  padding: 14px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card);
+  padding: 16px;
   line-height: 1.65;
   font-size: 14px;
   overflow: auto;
@@ -2952,46 +5125,55 @@ function eventAccent(eventType: string): string {
 }
 
 .chat-bubble {
-  max-width: 92%;
-  border-radius: 10px;
-  padding: 10px 14px;
-  border: 1px solid #334155;
+  max-width: 90%;
+  border-radius: var(--radius-card);
+  padding: 11px 15px;
+  border: 1px solid var(--border-default);
   word-break: break-word;
+  box-shadow: var(--shadow-sm);
 }
 
 .bubble-user {
   align-self: flex-end;
-  background: #1e3a8a;
-  border-color: #3b82f6;
-  color: #f8fafc;
+  background: var(--bubble-user-bg);
+  border-color: var(--bubble-user-border);
+  color: var(--bubble-user-text);
+}
+
+.bubble-user .bubble-role {
+  color: var(--bubble-user-role);
 }
 
 .bubble-assistant {
   align-self: flex-start;
-  background: #172033;
-  border-color: #334155;
-  color: #e2e8f0;
+  background: var(--bubble-ai-bg);
+  border-color: var(--bubble-ai-border);
+  color: var(--bubble-ai-text);
+}
+
+.bubble-assistant .bubble-role {
+  color: var(--bubble-ai-role);
 }
 
 .bubble-system {
   align-self: stretch;
   max-width: 100%;
-  background: #1e1b4b;
-  border-color: #4f46e5;
-  color: #c7d2fe;
+  background: var(--bubble-sys-bg);
+  border-color: var(--bubble-sys-border);
+  color: var(--bubble-sys-text);
   font-size: 12px;
 }
 
 .bubble-role {
   font-size: 11px;
   font-weight: 700;
-  color: #93c5fd;
   margin-bottom: 4px;
+  letter-spacing: 0.01em;
 }
 
 .bubble-typing {
   font-size: 12px;
-  color: #94a3b8;
+  color: var(--text-muted);
   font-style: italic;
 }
 
@@ -3007,7 +5189,8 @@ function eventAccent(eventType: string): string {
 .bubble-body :deep(.md-h3),
 .bubble-body :deep(.md-h4) {
   margin: 10px 0 6px;
-  color: #f8fafc;
+  font-family: var(--font-display);
+  color: inherit;
   line-height: 1.35;
 }
 
@@ -3029,95 +5212,269 @@ function eventAccent(eventType: string): string {
 }
 
 .bubble-body :deep(.md-inline-code) {
-  background: #020617;
-  color: #7dd3fc;
+  background: var(--bg-code);
+  color: var(--text-code);
+  border: 1px solid var(--border-subtle);
   padding: 1px 5px;
-  border-radius: 4px;
+  border-radius: 5px;
   font-size: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 
 .bubble-body :deep(.md-code-wrap) {
   margin: 8px 0;
-  background: #020617;
-  border: 1px solid #334155;
-  border-radius: 7px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
   overflow: hidden;
 }
 
 .bubble-body :deep(.md-code-lang) {
   display: block;
-  background: #0f172a;
-  color: #94a3b8;
+  background: var(--bg-code-header);
+  color: var(--text-muted);
   font-size: 10px;
+  font-weight: 600;
   padding: 3px 10px;
-  border-bottom: 1px solid #1e293b;
+  border-bottom: 1px solid var(--border-subtle);
   text-transform: uppercase;
 }
 
 .bubble-body :deep(.md-pre) {
   margin: 0;
-  padding: 10px;
+  padding: 10px 12px;
   overflow: auto;
   font-size: 12px;
-  color: #e2e8f0;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text-code);
+  font-family: var(--font-mono);
 }
 
-.chat-welcome {
-  margin: auto;
-  max-width: 560px;
-  text-align: center;
-  padding: 36px 16px;
-  color: #94a3b8;
+/* Asymmetric Bento Welcome Studio */
+.bento-studio {
+  margin: auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 10px 4px;
 }
 
-.welcome-title {
-  font-size: 16px;
+.studio-hero {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  padding: 20px 22px;
+  border-radius: var(--radius-panel);
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  box-shadow: var(--shadow-sm);
+}
+
+.studio-orb-wrap {
+  padding: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.studio-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.studio-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-primary);
+  letter-spacing: 0.02em;
+}
+
+.eyebrow-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-primary);
+}
+
+.studio-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 22px;
   font-weight: 700;
-  color: #e2e8f0;
-  margin-bottom: 8px;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  line-height: 1.25;
 }
 
-.welcome-desc {
+.studio-desc {
   margin: 0;
   font-size: 13px;
-  line-height: 1.7;
+  color: var(--text-secondary);
+  line-height: 1.65;
+  max-width: 640px;
 }
 
+.studio-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.bento-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.bento-span-7 {
+  grid-column: span 7;
+}
+
+.bento-span-5 {
+  grid-column: span 5;
+}
+
+.bento-preset-card {
+  padding: 16px 18px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  color: var(--text-primary);
+}
+
+.bento-preset-card:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.bento-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.bento-tag {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.bento-tag-1 {
+  color: var(--bento-1-accent);
+}
+
+.bento-tag-2 {
+  color: var(--bento-2-accent);
+}
+
+.bento-tag-3 {
+  color: var(--bento-3-accent);
+}
+
+.bento-tag-4 {
+  color: var(--bento-4-accent);
+}
+
+.bento-arrow {
+  color: var(--text-muted);
+  transition: transform 200ms var(--ease-spring), color 180ms ease;
+}
+
+.bento-preset-card:hover .bento-arrow {
+  color: var(--text-primary);
+  transform: translate(2px, -2px);
+}
+
+.bento-card-title {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.bento-card-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.bento-card-prompt {
+  margin-top: auto;
+  padding-top: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Composer Inputs */
 .hidden-file-input {
   display: none;
-}
-
-.composer {
-  display: flex;
-  gap: 8px;
-  align-items: center;
 }
 
 .composer-input {
   flex: 1;
   min-width: 0;
-  background: #0f172a;
-  color: #fff;
-  border: 1px solid #475569;
-  border-radius: 8px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
   padding: 9px 12px;
   font-size: 13px;
+  outline: none;
+  transition: border-color 180ms ease;
 }
 
+.composer-input:focus {
+  border-color: var(--accent-primary);
+}
+
+.composer-input--borderless {
+  border-color: transparent;
+  background: transparent;
+  padding: 7px 6px;
+}
+
+.composer-input--borderless:focus {
+  border-color: transparent;
+}
+
+/* ============================================================================
+ * Right Sidebar: Event Waterfall & Approval Inbox
+ * ============================================================================ */
 .tabs-bar {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px;
+  gap: 5px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  padding: 3px;
 }
 
 .tab-btn {
-  background: #0f172a;
-  color: #94a3b8;
-  border: 1px solid #334155;
-  border-radius: 8px;
-  padding: 8px 10px;
+  background: transparent;
+  color: var(--text-muted);
+  border: none;
+  border-radius: calc(var(--radius-control) - 2px);
+  padding: 7px 10px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -3125,20 +5482,26 @@ function eventAccent(eventType: string): string {
   align-items: center;
   justify-content: center;
   gap: 6px;
+  transition: background 180ms ease, color 180ms ease, box-shadow 180ms ease;
+}
+
+.tab-btn:hover:not(.active) {
+  color: var(--text-primary);
+  background: var(--bg-hover);
 }
 
 .tab-btn.active {
-  background: #1d4ed8;
-  border-color: #3b82f6;
-  color: #ffffff;
+  background: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  box-shadow: var(--shadow-sm);
 }
 
 .inbox-count {
-  background: #f59e0b;
-  color: #0f172a;
-  border-radius: 999px;
+  background: var(--amber);
+  color: #ffffff;
+  border-radius: var(--radius-pill);
   padding: 0 6px;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 700;
 }
 
@@ -3147,45 +5510,48 @@ function eventAccent(eventType: string): string {
   overflow: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
   padding-right: 2px;
 }
 
 .usage-card {
-  background: #0f172a;
-  border: 1px solid #1e3a8a;
+  background: var(--emerald-soft);
+  border: 1px solid var(--emerald-border);
   padding: 8px 10px;
-  border-radius: 8px;
-  font-size: 12px;
-  color: #34d399;
+  border-radius: var(--radius-control);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--emerald-text);
 }
 
 .event-card {
-  background: #0f172a;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent-primary);
   padding: 8px 10px;
-  border-radius: 6px;
+  border-radius: var(--radius-control);
   font-size: 12px;
-  border-left: 3px solid #38bdf8;
 }
 
 .event-header {
   display: flex;
   justify-content: space-between;
-  color: #93c5fd;
+  color: var(--text-primary);
   font-size: 12px;
 }
 
 .ev-seq {
-  color: #64748b;
+  color: var(--text-muted);
   font-weight: 400;
   margin-left: 4px;
+  font-family: var(--font-mono);
 }
 
 .event-payload {
   margin: 4px 0 0;
   white-space: pre-wrap;
   word-break: break-word;
-  color: #cbd5e1;
+  color: var(--text-secondary);
   font-size: 11px;
 }
 
@@ -3198,20 +5564,20 @@ function eventAccent(eventType: string): string {
 
 .inbox-hint {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .inbox-card-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  color: #fbbf24;
+  color: var(--amber-text);
   font-size: 13px;
 }
 
 .inbox-id {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .inbox-meta {
@@ -3219,14 +5585,14 @@ function eventAccent(eventType: string): string {
   gap: 10px;
   flex-wrap: wrap;
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .note-input {
-  background: #1e293b;
-  color: #f8fafc;
-  border: 1px solid #475569;
-  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
   padding: 6px 8px;
   font-size: 12px;
 }
@@ -3238,13 +5604,15 @@ function eventAccent(eventType: string): string {
 }
 
 .empty-hint {
-  color: #64748b;
+  color: var(--text-muted);
   font-size: 12px;
   text-align: center;
-  padding: 20px 12px;
+  padding: 22px 12px;
 }
 
-/* 企业管理台样式 */
+/* ============================================================================
+ * Enterprise Admin Console & Bento Overview Dashboard
+ * ============================================================================ */
 .admin-shell {
   flex: 1;
   display: flex;
@@ -3254,34 +5622,46 @@ function eventAccent(eventType: string): string {
 
 .admin-tabs-bar {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
-  background: #1e293b;
-  border: 1px solid #334155;
-  border-radius: 10px;
-  padding: 8px 10px;
+  background: var(--bg-surface);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--panel-saturate));
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-panel);
+  padding: 7px 10px;
+  box-shadow: var(--shadow-sm);
 }
 
 .admin-tab-btn {
-  background: #0f172a;
-  color: #94a3b8;
-  border: 1px solid #334155;
-  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
   padding: 7px 14px;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 180ms ease, color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.admin-tab-btn:hover:not(.active) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 .admin-tab-btn.active {
-  background: #2563eb;
-  border-color: #3b82f6;
-  color: #ffffff;
+  background: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  box-shadow: var(--shadow-sm);
 }
 
 .admin-panel {
   flex: 1;
-  gap: 14px;
+  gap: 16px;
 }
 
 .admin-section-head {
@@ -3294,14 +5674,17 @@ function eventAccent(eventType: string): string {
 
 .admin-heading {
   margin: 0;
-  font-size: 17px;
-  color: #f8fafc;
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
 }
 
 .admin-sub {
   margin: 4px 0 0;
   font-size: 12px;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .admin-toolbar,
@@ -3346,49 +5729,57 @@ function eventAccent(eventType: string): string {
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: #e2e8f0;
+  color: var(--text-primary);
   padding: 6px 0;
   cursor: pointer;
 }
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
 }
 
 .kpi-card {
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 10px;
-  padding: 12px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .kpi-label {
   font-size: 11px;
-  color: #94a3b8;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
 
 .kpi-val {
-  font-size: 22px;
-  color: #f8fafc;
+  font-family: var(--font-display);
+  font-size: 26px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  color: var(--text-primary);
+}
+
+.kpi-foot {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
 }
 
 .kpi-amber {
-  color: #fbbf24;
+  color: var(--amber);
 }
 
 .kpi-green {
-  color: #34d399;
+  color: var(--emerald);
 }
 
 .admin-two-col {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-  gap: 12px;
+  gap: 14px;
 }
 
 .cards-grid {
@@ -3398,37 +5789,40 @@ function eventAccent(eventType: string): string {
 }
 
 .sub-card {
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 10px;
-  padding: 12px 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  box-shadow: var(--shadow-sm);
 }
 
 .sub-card-title {
   margin: 0;
+  font-family: var(--font-display);
   font-size: 14px;
-  color: #e2e8f0;
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .kv-grid {
   margin: 0;
   display: grid;
   grid-template-columns: 130px 1fr;
-  gap: 6px 10px;
+  gap: 7px 10px;
   font-size: 12px;
 }
 
 .kv-grid dt {
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .kv-grid dd {
   margin: 0;
-  color: #f1f5f9;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
 }
 
 .finops-metrics {
@@ -3438,20 +5832,26 @@ function eventAccent(eventType: string): string {
 }
 
 .finops-stat {
-  background: #1e293b;
-  border: 1px solid #334155;
-  border-radius: 8px;
-  padding: 8px 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  padding: 9px 11px;
   display: flex;
   flex-direction: column;
   gap: 4px;
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .finops-stat strong {
   font-size: 14px;
-  color: #f8fafc;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.table-scroll {
+  width: 100%;
+  overflow-x: auto;
 }
 
 .data-table {
@@ -3462,21 +5862,25 @@ function eventAccent(eventType: string): string {
 
 .data-table th,
 .data-table td {
-  border-bottom: 1px solid #334155;
-  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 9px 10px;
   text-align: left;
   vertical-align: top;
 }
 
 .data-table th {
-  color: #94a3b8;
+  color: var(--text-muted);
   font-weight: 600;
-  background: #0f172a;
+  background: var(--bg-input);
+}
+
+.data-table tbody tr:hover {
+  background: var(--bg-hover);
 }
 
 .preview-cell {
   max-width: 280px;
-  color: #cbd5e1;
+  color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3498,66 +5902,70 @@ function eventAccent(eventType: string): string {
 }
 
 .status-pill {
-  border-radius: 999px;
-  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  padding: 2px 9px;
   font-size: 11px;
   font-weight: 600;
 }
 
 .pill-green {
-  background: #052e16;
-  color: #86efac;
-  border: 1px solid #16a34a;
+  background: var(--emerald-soft);
+  color: var(--emerald-text);
+  border: 1px solid var(--emerald-border);
 }
 
 .pill-blue {
-  background: #1e3a8a;
-  color: #bfdbfe;
-  border: 1px solid #2563eb;
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border: 1px solid var(--accent-border);
 }
 
 .pill-amber {
-  background: #451a03;
-  color: #fcd34d;
-  border: 1px solid #d97706;
+  background: var(--amber-soft);
+  color: var(--amber-text);
+  border: 1px solid var(--amber-border);
 }
 
 .pill-red {
-  background: #450a0a;
-  color: #fca5a5;
-  border: 1px solid #dc2626;
+  background: var(--rose-soft);
+  color: var(--rose-text);
+  border: 1px solid var(--rose-border);
 }
 
 .pill-slate {
-  background: #1e293b;
-  color: #cbd5e1;
-  border: 1px solid #475569;
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-default);
 }
 
 .muted-text {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .memory-content {
   font-size: 13px;
-  color: #e2e8f0;
+  color: var(--text-primary);
   white-space: pre-wrap;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 .warning-list {
   margin: 0 0 0 18px;
   padding: 0;
   font-size: 12px;
-  color: #fcd34d;
+  color: var(--amber-text);
 }
 
-/* 弹窗样式 */
+/* ============================================================================
+ * Command Palette Modal & Auth Modal
+ * ============================================================================ */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(2, 6, 23, 0.78);
+  background: var(--bg-backdrop);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3565,15 +5973,150 @@ function eventAccent(eventType: string): string {
   z-index: 1000;
 }
 
+.cmdk-card {
+  width: 100%;
+  max-width: 600px;
+  max-height: 78vh;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.cmdk-input-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.cmdk-search-icon {
+  color: var(--text-muted);
+}
+
+.cmdk-input {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  outline: none;
+}
+
+.cmdk-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cmdk-item {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: var(--radius-control);
+  padding: 9px 11px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.cmdk-item.selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.cmdk-item-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cmdk-group-tag {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  padding: 2px 8px;
+}
+
+.cmdk-item-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cmdk-item-copy strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmdk-item-copy span {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmdk-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cmdk-active-pill {
+  background: var(--pill-active-bg);
+  color: var(--pill-active-text);
+  border-radius: var(--radius-pill);
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.cmdk-footer {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .modal-card {
   width: 100%;
   max-width: 680px;
   max-height: 90vh;
   overflow: auto;
-  background: #1e293b;
-  border: 1px solid #475569;
-  border-radius: 14px;
-  padding: 18px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-lg);
+  padding: 18px 20px;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -3588,14 +6131,16 @@ function eventAccent(eventType: string): string {
 
 .modal-title {
   margin: 0;
+  font-family: var(--font-display);
   font-size: 16px;
-  color: #f8fafc;
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .auth-current-box {
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 9px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
   padding: 10px 12px;
   font-size: 12px;
   display: flex;
@@ -3614,7 +6159,7 @@ function eventAccent(eventType: string): string {
 .auth-section-label {
   font-size: 12px;
   font-weight: 600;
-  color: #cbd5e1;
+  color: var(--text-secondary);
 }
 
 .demo-accounts-grid {
@@ -3624,21 +6169,23 @@ function eventAccent(eventType: string): string {
 }
 
 .demo-acct-card {
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 9px;
-  padding: 10px;
-  color: #f8fafc;
+  background: var(--bg-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
+  padding: 10px 12px;
+  color: var(--text-primary);
   text-align: left;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  transition: border-color 180ms ease, background 180ms ease, transform 180ms var(--ease-spring);
 }
 
 .demo-acct-card:hover:not(:disabled) {
-  border-color: #3b82f6;
-  background: #172554;
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  transform: translateY(-1px);
 }
 
 .demo-acct-head {
@@ -3651,12 +6198,12 @@ function eventAccent(eventType: string): string {
 
 .demo-acct-meta {
   font-size: 11px;
-  color: #93c5fd;
+  color: var(--accent-primary);
 }
 
 .demo-acct-desc {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-muted);
   line-height: 1.4;
 }
 
@@ -3671,19 +6218,35 @@ function eventAccent(eventType: string): string {
   gap: 8px;
 }
 
-/* 按钮与通用控件 */
+/* ============================================================================
+ * Semantic Buttons & Controls (Theme-Adaptive across All 5 Skins × Light/Dark)
+ * ============================================================================ */
 .btn {
-  border: none;
-  border-radius: 7px;
-  padding: 7px 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  padding: 7px 13px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  transition:
+    background 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease,
+    transform 180ms var(--ease-spring),
+    box-shadow 180ms ease;
+}
+
+.btn:hover:not(:disabled) {
+  transform: translateY(-1px);
 }
 
 .btn:disabled {
-  opacity: 0.5;
+  opacity: 0.48;
   cursor: not-allowed;
 }
 
@@ -3697,233 +6260,93 @@ function eventAccent(eventType: string): string {
   font-size: 11px;
 }
 
+.btn-icon {
+  padding: 5px 6px;
+}
+
 .btn-primary {
-  background: #2563eb;
-  padding: 9px 16px;
+  background: var(--accent-primary);
+  color: var(--accent-contrast);
+  padding: 8px 15px;
   font-size: 13px;
+  box-shadow: var(--shadow-sm);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-primary-hover);
+  box-shadow: var(--shadow-glow);
 }
 
 .btn-slate {
-  background: #334155;
-  border: 1px solid #475569;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border-color: var(--border-default);
+}
+
+.btn-slate:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
 }
 
 .btn-indigo {
-  background: #4f46e5;
+  background: var(--accent-soft);
+  color: var(--accent-primary);
+  border-color: var(--accent-border);
+}
+
+.btn-indigo:hover:not(:disabled) {
+  background: var(--accent-primary);
+  color: var(--accent-contrast);
 }
 
 .btn-green {
-  background: #16a34a;
+  background: var(--emerald-soft);
+  color: var(--emerald-text);
+  border-color: var(--emerald-border);
 }
 
-.btn-red {
-  background: #dc2626;
-}
-
-.btn-amber {
-  background: #d97706;
-}
-
-.btn-cyan {
-  background: #0891b2;
-}
-
-.branch-switcher {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  background: #0f172a;
-  border: 1px solid #334155;
-  border-radius: 8px;
-  padding: 4px 8px;
-}
-
-.branch-label {
-  font-size: 13px;
-}
-
-.branch-select {
-  background: #1e293b;
-  color: #e2e8f0;
-  border: 1px solid #475569;
-  border-radius: 6px;
-  padding: 5px 8px;
-  font-size: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-}
-
-.branch-input {
-  width: 120px;
-  background: #1e293b;
-  color: #f8fafc;
-  border: 1px solid #475569;
-  border-radius: 6px;
-  padding: 4px 8px;
-  font-size: 12px;
-}
-
-.steering-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.steering-pill {
-  background: #431407;
-  color: #fdba74;
-  border: 1px solid #f97316;
-  border-radius: 999px;
-  padding: 3px 10px;
-  font-size: 11px;
-  font-weight: 500;
-}
-
-.artifacts-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  font-size: 12px;
-}
-
-.artifact-chip {
-  background: #052e16;
-  color: #86efac;
-  border: 1px solid #22c55e;
-  border-radius: 999px;
-  padding: 3px 10px;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.artifact-chip:hover,
-.artifact-chip.active {
-  background: #14532d;
-  border-color: #4ade80;
-  color: #dcfce7;
-}
-
-.artifact-inspector {
-  background: #022c22;
-  border: 1px solid #22c55e;
-  border-radius: 10px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.artifact-inspector-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.artifact-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  font-size: 12px;
-  color: #bbf7d0;
-}
-
-.artifact-id {
-  background: #0f172a;
-  color: #86efac;
-  border-radius: 4px;
-  padding: 2px 6px;
-  font-size: 11px;
-}
-
-.artifact-chars {
-  color: #94a3b8;
-  font-size: 11px;
-}
-
-.artifact-content {
-  max-height: 240px;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.question-card {
-  background: #083344;
-  border: 1px solid #06b6d4;
-  border-radius: 10px;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.question-title {
-  font-weight: 700;
-  color: #67e8f9;
-  font-size: 14px;
-}
-
-.question-options {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.option-pill {
-  background: #0f172a;
-  color: #e0f2fe;
-  border: 1px solid #0891b2;
-  border-radius: 8px;
-  padding: 6px 12px;
-  cursor: pointer;
-  font-size: 12px;
-  display: inline-flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  text-align: left;
-}
-
-.option-pill:hover {
-  border-color: #22d3ee;
-  background: #164e63;
-}
-
-.option-pill.selected {
-  background: #0e7490;
-  border-color: #67e8f9;
+.btn-green:hover:not(:disabled) {
+  background: var(--emerald);
   color: #ffffff;
 }
 
-.option-label {
-  font-weight: 600;
+.btn-red {
+  background: var(--rose-soft);
+  color: var(--rose-text);
+  border-color: var(--rose-border);
 }
 
-.option-desc {
-  font-size: 11px;
-  color: #bae6fd;
+.btn-red:hover:not(:disabled) {
+  background: var(--rose);
+  color: #ffffff;
 }
 
-.question-hint {
-  font-size: 11px;
-  color: #a5f3fc;
+.btn-amber {
+  background: var(--amber-soft);
+  color: var(--amber-text);
+  border-color: var(--amber-border);
 }
 
-.question-input {
-  background: #0f172a;
-  color: #f8fafc;
-  border: 1px solid #0891b2;
-  border-radius: 6px;
-  padding: 7px 10px;
-  font-size: 12px;
+.btn-amber:hover:not(:disabled) {
+  background: var(--amber);
+  color: #ffffff;
 }
 
-@media (max-width: 1120px) {
+.btn-cyan {
+  background: var(--cyan-soft);
+  color: var(--cyan-text);
+  border-color: var(--cyan-border);
+}
+
+.btn-cyan:hover:not(:disabled) {
+  background: var(--cyan);
+  color: #ffffff;
+}
+
+/* ============================================================================
+ * Responsive Breakpoints
+ * ============================================================================ */
+@media (max-width: 1180px) {
   .chat-layout,
   .chat-layout.sessions-collapsed {
     grid-template-columns: 1fr;
@@ -3935,9 +6358,26 @@ function eventAccent(eventType: string): string {
     max-height: none;
   }
 
+  .bento-span-7,
+  .bento-span-5 {
+    grid-column: span 12;
+  }
+
+  .studio-hero {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
   .task-form-grid,
   .auth-form-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .cmdk-trigger-label,
+  .stylekit-name {
+    display: none;
   }
 }
 </style>

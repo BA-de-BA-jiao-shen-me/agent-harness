@@ -8,10 +8,10 @@
 [![Tests](https://img.shields.io/badge/Tests-63%20Passed%20(0%20Warnings)-brightgreen.svg)](#verified-benchmarks)
 
 <p align="center">
-  <img src="docs/pyharness_v050_showcase.png" alt="PyHarness v0.5.0 企业级双工作台实拍效果图" width="100%" />
+  <img src="docs/pyharness_themes_showcase.png" alt="PyHarness 企业级双工作台 5 套 StyleKit 皮肤 × 浅深色双模实拍效果图" width="100%" />
 </p>
 
-> **100% 真实运行渲染实拍（免 Node.js / 免 Docker）**：左为 **员工对话工作台**（多会话/项目、工作区 CSV 沙箱分析、Hybrid RAG 引用、SHA-256 防篡改验签与实时 SSE 事件瀑布），右为 **企业治理管理台**（7 大控制面看板、FinOps 成本核算与四眼原则 SoD 审批队列）。本地执行 `python -m pyharness.cli serve --port 8000 --app` 即可一键打开独立桌面应用窗口。
+> **100% 本机真实运行 2× 高清实拍（零外部 CDN · 免 Node.js / 免 Docker）**：内置 **5 套高定离线皮肤**（黑曜瓷白磨砂 / 多巴胺磨砂 / 中国水墨 / 暖纸杂志 / 极客驾驶舱）× **浅色 / 深色 / 跟随系统零闪烁切换**、悬浮玻璃浮岛工作台、呼吸态 AI 光球、非对称 Bento 欢迎页与 FinOps 管理总览，以及全局 `⌘K / Ctrl+K` 命令面板。本地执行 `python -m pyharness.cli serve --port 8000 --app` 即可一键打开独立桌面应用窗口（支持 `?theme=light&style=dopamine` / `?theme=light&style=ink` 等 URL 参数瞬时直达）。
 
 ---
 
